@@ -1,0 +1,423 @@
+"""Manifest-driven Tela episode runner. Independent of story, cast and shot count."""
+import asyncio
+import hashlib
+import json
+import logging
+from pathlib import Path
+import shutil
+import tempfile
+import uuid
+
+import numpy as np
+import folder_paths
+import nodes
+from comfy import model_management
+from comfy.utils import ProgressBar
+
+from . import media, review
+from .segment import ENGINE, render, runtime_key, runtime_options, sampler
+from .plan import ACTIONS, FULL, SINGLE, ASSEMBLE, CHECK, PENDING, PICK_RENDER, PICK_EDIT, edit_shots, assets, geometry, identifier, input_path, parse, render_order
+
+LOG=logging.getLogger(__name__)
+CATEGORY="Tela/导演台"
+WEB_DIRECTORY="./web"
+
+
+def save_json(path,value):
+    path.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding="utf8")
+
+
+def info(path):
+    return json.loads((path/"take.json").read_text("utf8"))
+
+
+def project_dir(key):
+    return Path(folder_paths.get_output_directory())/"Tela_Director"/identifier(key)
+
+
+def catalog(root):
+    result={}
+    for p in (root/"shots").glob("*/v*/take.json"):
+        version=p.parent.name[1:]
+        if version.isdigit():
+            result.setdefault(p.parent.parent.name,{})[int(version)]=p.parent
+    return result
+
+
+def existing(db,i,v):
+    versions=db.get(i,{})
+    path=versions.get(v or max(versions,default=0))
+    if not path:raise ValueError(f"{i}：没有可用版本 {v or '最新'}。请先生成该镜或选择其他版本。")
+    return path
+
+
+def parent_of(s,shots,db,chosen):
+    if s["mode"]!="continue":return None
+    sid=s["source"];version=s.get("source_version","selected")
+    if version=="selected":
+        if sid in chosen:return chosen[sid]
+        version=shots.get(sid,{}).get("take",0)
+    try:
+        return existing(db,sid,version)
+    except ValueError as exc:
+        hint = "可一起勾选来源镜头生成新版。" if s.get("source_version","selected")=="selected" and sid in shots else "请先生成来源或更换来源版本。"
+        raise ValueError(f"{s['id']} 需要 {sid}：{exc} {hint}") from exc
+
+
+def validate(spec,action,root,settings):
+    db=catalog(root);shots={s["id"]:s for s in spec["shots"]}
+    order=render_order(spec,action)
+    shapes={}
+    predicted={}
+    def disk_shape(path):
+        meta=info(path)
+        for f in ("frames.npy","audio.npy"):
+            if not (path/f).is_file():raise ValueError(f"版本母版缺失：{path/f}")
+        return meta["frames"],meta["width"],meta["height"]
+    if action in (ASSEMBLE,PICK_EDIT):
+        shapes=[disk_shape(existing(db,s["id"],s.get("take",0))) for s in edit_shots(spec,action)]
+        if len({size[1:] for size in shapes})>1:raise ValueError("已选版本的画面尺寸不同。")
+        return db,order
+    sampler()
+    w,h=settings["width"],settings["height"]
+    if w%32 or h%32:raise ValueError("宽高必须是 32 的倍数。")
+    for i in order:
+        s=shots[i]
+        if s.get("imported_frames") or (action not in (SINGLE,PICK_RENDER) and s.get("take",0)):
+            predicted[i]=disk_shape(existing(db,i,s.get("take",0)))
+            if predicted[i][1:]!=(w,h):raise ValueError(f"{i}：采用版本为 {predicted[i][1]}×{predicted[i][2]}，#3 当前为 {w}×{h}。请将 #3 宽高改为采用版本尺寸。")
+            continue
+        pics,voices=assets(spec,s)
+        for filename in pics+voices:input_path(Path(folder_paths.get_input_directory()),filename)
+        if s["mode"]=="continue":
+            parent=s["source"]
+            if s.get("source_version","selected")=="selected" and parent in predicted:
+                shape=predicted[parent]
+            else:shape=disk_shape(parent_of(s,shots,db,{}))
+            if shape[0]<22 or shape[1:]!=(w,h):
+                raise ValueError(f"{i}：来源需要至少 22 帧且尺寸与目标一致。")
+        predicted[i]=(geometry(s)[1],w,h)
+    return db,order
+
+
+def signature(s,pics,voices,settings,parent):
+    root=Path(folder_paths.get_input_directory())
+    def stamp(p):
+        st=p.stat()
+        return str(p),st.st_size,st.st_mtime_ns
+    model_stamps=[]
+    for key,category in (("checkpoint","diffusion_models"),("text_encoder","text_encoders"),("video_vae","vae"),("audio_vae","vae")):
+        model_stamps.append(stamp(Path(folder_paths.get_full_path_or_raise(category,settings[key]))))
+    recipe=dict(pipeline=ENGINE,runtime=runtime_key(),options=runtime_options(parent is not None),mode=s["mode"],frames=geometry(s)[0],opening=s.get("opening",""),ending=s.get("ending",""),
+                prompt=s["prompt"],seed=s.get("seed",0),pictures=[stamp(input_path(root,p)) for p in pics],
+                voices=[stamp(input_path(root,p)) for p in voices],models=model_stamps,
+                loras=[(stamp(x.path),str(x)) for x in (settings.get("lora_stack") or ())],
+                size=[settings["width"],settings["height"]],parent=parent and [parent.parent.name,parent.name],
+                join=([settings[k] for k in ("color_match","flow_transition","transition_frames")] if parent else None))
+    return hashlib.sha256(json.dumps(recipe,sort_keys=True).encode()).hexdigest()
+
+
+def quick_plan(spec, action, settings, db, order):
+    if action not in (PENDING, SINGLE, ASSEMBLE):
+        raise ValueError("未知时间轴操作。")
+    shots={s["id"]:s for s in spec["shots"]}
+    chosen={}
+    rows=[]
+    for sid in (shots if action==ASSEMBLE else order):
+        shot=shots[sid]
+        latest=max(db.get(sid,{}),default=0)
+        parent=None
+        key=None
+        if action==ASSEMBLE or shot.get("imported_frames") or (action==PENDING and shot.get("take")):
+            path=existing(db,sid,shot.get("take",0))
+            operation="拼接" if action==ASSEMBLE else "采用"
+            parent_ref=info(path).get("parent")
+        else:
+            parent=parent_of(shot,shots,db,chosen)
+            parent_ref=[parent.parent.name,parent.name] if parent else None
+            pics,voices=assets(spec,shot)
+            key=signature(shot,pics,voices,settings,parent)
+            previous=db.get(sid,{}).get(latest)
+            if action==PENDING and previous and info(previous).get("signature")==key and all(
+                (previous/f).is_file() for f in ("frames.npy","audio.npy","shot.mp4")
+            ):
+                path=previous
+                operation="复用"
+            else:
+                path=Path(sid)/f"v{latest+1:04}"
+                operation="生成"
+        chosen[sid]=path
+        rows.append(dict(id=sid,title=shot.get("title",""),operation=operation,version=path.name,parent=parent_ref,signature=key))
+    return rows
+
+
+def preview_settings(inputs, loras):
+    settings=dict(inputs)
+    if any(isinstance(v,(list,dict)) for v in settings.values()):
+        raise ValueError("时间轴预览需要执行节点的实际参数值。")
+    if loras:
+        loader=nodes.NODE_CLASS_MAPPINGS["MieTelaAddLoRA"]
+        stack=None
+        for item in loras:
+            stack=loader.execute(lora=item["lora"],strength=float(item["strength"]),apply_mode=item["apply_mode"],extra_loras=item.get("extra_loras","[]"),stack=stack).args[0]
+        settings["lora_stack"]=stack
+    return settings
+
+
+class Manifest:
+    CATEGORY=CATEGORY
+    FUNCTION="read"
+    RETURN_TYPES=("TELA_DIRECTOR_PLAN",)
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"manifest":("STRING",{"multiline":True,"dynamicPrompts":False,"default":'{"schema":1,"project":"my_episode","shots":[]}'})}}
+    def read(self,manifest):
+        return (parse(manifest),)
+
+
+def report_stage(stage, shot=None, done=None, total=None):
+    from comfy_execution.progress import get_progress_state
+
+    state=get_progress_state()
+    server=getattr(PromptServer,"instance",None)
+    if server and state.prompt_id and state.client_id:
+        server.send_sync("tela-director.stage", dict(prompt_id=state.prompt_id, stage=stage,
+                         shot=shot, done=done, total=total), state.client_id)
+
+
+class Director:
+    CATEGORY=CATEGORY
+    FUNCTION="run"
+    RETURN_TYPES=("STRING",)
+    OUTPUT_NODE=True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        req={"plan":("TELA_DIRECTOR_PLAN",),"action":(list(ACTIONS),)}
+        for k,cat in [("checkpoint","diffusion_models"),("text_encoder","text_encoders"),("video_vae","vae"),("audio_vae","vae")]:
+            req[k]=(folder_paths.get_filename_list(cat),)
+        for k,v in [("width",1024),("height",576)]:
+            req[k]=("INT",{"default":v,"min":32,"max":4096,"step":32})
+        req.update(color_match=("BOOLEAN",{"default":True}),flow_transition=("BOOLEAN",{"default":False}),
+                   transition_frames=("INT",{"default":7,"min":1,"max":22}))
+        return {"required":req,"optional":{"lora_stack":("MIE_TELA_LORA_STACK",)}}
+
+    @classmethod
+    def IS_CHANGED(cls,**kwargs):return float("nan")
+
+    def run(self,plan,action,**settings):
+        root=project_dir(plan["project"])
+        db,order=validate(plan,action,root,settings)
+        shots={s["id"]:s for s in plan["shots"]}
+        preview=plan.get("_director_confirmed")
+        quick_rows={}
+        if action==PENDING or preview is not None:
+            rows=quick_plan(plan,action,settings,db,order)
+            if preview is not None and rows!=preview:
+                raise ValueError("素材或镜头版本已变化，请在时间轴重新预览本次任务。")
+            quick_rows={r["id"]:r for r in rows}
+        if action==CHECK:
+            return (f"检查通过：{len(shots)} 镜。依赖顺序："+" → ".join(order),)
+        if not shutil.which("ffmpeg"):raise ValueError("找不到 ffmpeg。")
+        chosen={};lines=[];progress=ProgressBar(len(order)+int(action in (FULL,ASSEMBLE,PICK_EDIT)))
+        for step,i in enumerate(order):
+            model_management.throw_exception_if_processing_interrupted()
+            s=shots[i]
+            if s.get("imported_frames") or (action not in (SINGLE,PICK_RENDER) and s.get("take")):
+                chosen[i]=existing(db,i,s.get("take",0))
+                lines.append(f"{i} · 采用 {chosen[i].name}");progress.update(1);continue
+            if action==PENDING and quick_rows[i]["operation"]=="复用":
+                chosen[i]=existing(db,i,int(quick_rows[i]["version"][1:]))
+                lines.append(f"{i} · 复用 {chosen[i].name}");progress.update(1);continue
+            parent=parent_of(s,shots,db,chosen)
+            pics,voices=assets(plan,s)
+            key=signature(s,pics,voices,settings,parent)
+            if action==FULL:
+                previous=next((p for _,p in sorted(db.get(i,{}).items(),reverse=True) if info(p).get("signature")==key
+                               and all((p/f).exists() for f in ("frames.npy","audio.npy","shot.mp4"))),None)
+                if previous:
+                    chosen[i]=previous;lines.append(f"{i} · 复用 {previous.name}");progress.update(1);continue
+            base=root/"shots"/i;base.mkdir(parents=True,exist_ok=True)
+            version=1+max(db.get(i,{}),default=0)
+            dest=base/f"v{version:04}"
+            LOG.info("[Tela Director] %s %s → %s",plan["project"],i,dest)
+            with tempfile.TemporaryDirectory(dir=base) as tmp:
+                stage=Path(tmp)/"take";stage.mkdir()
+                report_stage("生成镜头",i,step,len(order))
+                render(s,pics,voices,parent,settings,stage)
+                report_stage("保存镜头",i,step,len(order))
+                media.export_mp4([stage],stage/"shot.mp4")
+                sampled,n=geometry(s)
+                save_json(stage/"take.json",dict(shot=i,version=version,parent=([parent.parent.name,parent.name] if parent else None),
+                         engine=ENGINE,signature=key,width=settings["width"],height=settings["height"],frames=n,sampled=sampled,
+                         shot_plan=s,pictures=pics,voices=voices,
+                         render_options=dict(loras=[str(x) for x in (settings.get("lora_stack") or ())],
+                                             color_match=settings["color_match"],flow_transition=settings["flow_transition"],
+                                             transition_frames=settings["transition_frames"]),
+                         models={k:settings[k] for k in ("checkpoint","text_encoder","video_vae","audio_vae")}))
+                stage.rename(dest)
+            chosen[i]=dest;lines.append(f"{i} · 新版 {dest.name} · {n} 帧 · {dest/'shot.mp4'}");progress.update(1)
+        if action in (FULL,ASSEMBLE,PICK_EDIT):
+            selected=[chosen.get(s["id"]) or existing(db,s["id"],s.get("take",0)) for s in edit_shots(plan,action)]
+            seams={};timeline=[];cursor=0
+            for k,p in enumerate(selected):
+                m=info(p);parent=m.get("parent")
+                if parent and k:
+                    prev=selected[k-1]
+                    if [prev.parent.name,prev.name]==parent:seams[k-1]=p/"seam.npy"
+                    else:lines.append(f"{p.parent.name}：续拍来源 {parent} 与剪辑前一镜不同，按清单硬切。")
+                timeline.append(dict(shot=p.parent.name,take=p.name,start_frame=cursor,frames=m["frames"],parent=parent))
+                cursor+=m["frames"]
+            edits=root/"edits";edits.mkdir(parents=True,exist_ok=True)
+            dest=edits/("episode_"+uuid.uuid4().hex[:12])
+            with tempfile.TemporaryDirectory(dir=edits) as tmp:
+                stage=Path(tmp)/"edit";stage.mkdir()
+                report_stage("拼接成片",done=len(order),total=len(order)+1)
+                media.export_mp4(selected,stage/"episode.mp4",seams)
+                save_json(stage/"edit.json",dict(fps=24,frames=cursor,timeline=timeline,manifest=plan))
+                stage.rename(dest)
+            progress.update(1);lines.append(f"成片 {cursor} 帧 / {cursor/24:.2f} 秒 · {dest/'episode.mp4'}")
+        return ("\n".join(lines),)
+
+
+class DirectorV2(Director):
+    @classmethod
+    def INPUT_TYPES(cls):
+        schema = super().INPUT_TYPES()
+        schema["required"]["action"] = ([*ACTIONS, PICK_RENDER, PICK_EDIT, PENDING],)
+        return schema
+
+
+def selection_preview(spec, db):
+    shots = {s["id"]: s for s in spec["shots"]}
+    spans = [(s["id"], geometry(s)[1]) for s in spec["shots"]]
+    result = {"spans": spans, "generate": [], "edit": []}
+    planned = {}
+    try:
+        for i in render_order(spec, PICK_RENDER):
+            shot = shots[i]
+            parent = parent_of(shot, shots, db, planned)
+            if shot.get("imported_frames"):
+                planned[i] = existing(db,i,shot.get("take",0))
+                result["generate"].append(f"{i} · 采用导入母版 {planned[i].name}")
+                continue
+            version = 1 + max(db.get(i, {}), default=0)
+            planned[i] = Path(i) / f"v{version:04}"
+            line = f"{i} → {planned[i].name}"
+            if parent:
+                line += f"（接 {parent.parent.name}/{parent.name}）"
+            result["generate"].append(line)
+    except ValueError as exc:
+        result["generate"].append(str(exc))
+    try:
+        for s in edit_shots(spec, PICK_EDIT):
+            try:
+                path = existing(db, s["id"], s.get("take", 0))
+                result["edit"].append(f"{s['id']}/{path.name}")
+            except ValueError as exc:
+                result["edit"].append(str(exc))
+    except ValueError as exc:
+        result["edit"].append(str(exc))
+    return result
+
+
+NODE_CLASS_MAPPINGS={"TelaDirectorManifest":Manifest,"TelaEpisodeDirector":Director}
+NODE_DISPLAY_NAME_MAPPINGS={"TelaDirectorManifest":"故事与分镜清单","TelaEpisodeDirector":"导演台 · 执行与剪辑"}
+
+NODE_CLASS_MAPPINGS.update(TelaDirectorManifestV2=Manifest, TelaEpisodeDirectorV2=DirectorV2)
+NODE_DISPLAY_NAME_MAPPINGS.update(TelaDirectorManifestV2="分镜导演台 V2", TelaEpisodeDirectorV2="导演台 V2 · 执行与剪辑")
+
+from aiohttp import web
+from server import PromptServer
+
+if getattr(PromptServer,"instance",None) is not None:
+    @PromptServer.instance.routes.get("/tela-director/takes")
+    async def director_takes(request):
+        try:
+            versions=catalog(project_dir(request.query.get("project","")))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        return web.json_response({key:sorted(group,reverse=True) for key,group in versions.items()})
+
+    @PromptServer.instance.routes.post("/tela-director/selection-preview")
+    async def director_selection_preview(request):
+        try:
+            spec = parse(await request.text())
+            return web.json_response(selection_preview(spec, catalog(project_dir(spec["project"]))))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
+    @PromptServer.instance.routes.get("/tela-director/film-library")
+    async def director_film_library(request):
+        try:
+            project=identifier(request.query["project"])
+        except (KeyError,ValueError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        root=project_dir(project)
+        items=[]
+        def add(path, meta_path, label, shot=None):
+            try:
+                updated=path.stat().st_mtime
+                meta=json.loads(meta_path.read_text("utf8"))
+            except (OSError,ValueError):
+                return
+            items.append(dict(path=(Path("Tela_Director")/project/path.relative_to(root)).as_posix(),
+                              label=label,shot=shot,title=(meta.get("shot_plan") or {}).get("title"),
+                              frames=meta.get("frames"),updated=updated,
+                              timeline=[row["shot"] for row in meta.get("timeline",[])]))
+        for shot,versions in catalog(root).items():
+            for take in versions.values():
+                add(take/"shot.mp4",take/"take.json",take.name,shot)
+        for movie in (root/"edits").glob("episode_*/episode.mp4"):
+            add(movie,movie.with_name("edit.json"),"拼接成片")
+        return web.json_response(sorted(items,key=lambda item:item["updated"],reverse=True))
+
+    @PromptServer.instance.routes.get("/tela-director/review")
+    async def director_review(request):
+        try:
+            db=catalog(project_dir(request.query["project"]))
+            if "shot" in request.query:
+                return web.json_response(info(existing(db,identifier(request.query["shot"]),int(request.query["version"]))))
+            result={}
+            for sid,versions in db.items():
+                result[sid]={}
+                for version,path in versions.items():
+                    meta=info(path)
+                    result[sid][version]={k:meta.get(k) for k in ("frames","parent","imported")}
+            return web.json_response(result)
+        except (KeyError,ValueError,OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
+    @PromptServer.instance.routes.post("/tela-director/import-movie")
+    async def director_import_movie(request):
+        try:
+            data=await request.json()
+            source=input_path(Path(folder_paths.get_input_directory()),data["file"])
+            meta=await asyncio.to_thread(review.import_movie,project_dir(data["project"]),source,data["file"],data["width"],data["height"])
+            return web.json_response(meta)
+        except (KeyError,ValueError,OSError,RuntimeError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
+    @PromptServer.instance.routes.get("/tela-director/seam")
+    async def director_seam(request):
+        try:
+            q=request.query
+            db=catalog(project_dir(q["project"]))
+            left=existing(db,identifier(q["left"]),int(q["lv"]))
+            right=existing(db,identifier(q["right"]),int(q["rv"]))
+            data=await asyncio.to_thread(review.seam_movie,left,right)
+            return web.Response(body=data,content_type="video/mp4")
+        except (KeyError,ValueError,OSError,RuntimeError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
+    @PromptServer.instance.routes.post("/tela-director/quick-plan")
+    async def director_quick_plan(request):
+        try:
+            data=await request.json()
+            spec=parse(data["manifest"])
+            action=data["action"]
+            settings=preview_settings(data["settings"],data.get("loras",[]))
+            db,order=validate(spec,action,project_dir(spec["project"]),settings)
+            return web.json_response(quick_plan(spec,action,settings,db,order))
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))

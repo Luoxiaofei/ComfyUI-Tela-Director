@@ -1,0 +1,75 @@
+import {api} from "../../scripts/api.js";
+import {mediaUrl} from "./director_media.js";
+
+function element(tag,text){
+    const node=document.createElement(tag);
+    if(text)node.textContent=text;
+    return node;
+}
+
+export async function openFilms(host,project,current){
+    const dialog=element("dialog"),head=element("header"),title=element("h2","成片库");
+    dialog.className="director-review film-library";
+    dialog.setAttribute("aria-label","成片库");
+    const close=element("button","关闭");close.onclick=()=>dialog.close();head.append(title,close);
+    const tools=element("nav"),filter=element("select"),list=element("div"),viewer=element("section");
+    filter.setAttribute("aria-label","筛选成片");tools.append(filter);
+    list.className="film-list";viewer.textContent="正在读取成片…";
+    const body=element("div");body.className="film-body";body.append(list,viewer);
+    dialog.append(head,tools,body);
+    const article=host.querySelector("article");
+    const video=element("video");
+    video.controls=true;video.playsInline=true;video.preload="auto";
+    const status=element("small");status.setAttribute("role","status");
+    const heading=element("strong"), timeline=element("p");
+    let selectedPath;
+    const ready=()=>{status.textContent="";};
+    video.oncanplay=video.onplaying=ready;
+    video.onwaiting=()=>{status.textContent="正在缓冲…";};
+    video.onerror=()=>{status.textContent="视频读取失败，请重新选择。";};
+    article.append(dialog);
+    dialog.onclose=()=>{
+        video.pause();video.removeAttribute("src");video.load();dialog.remove();
+    };
+    dialog.showModal();
+    try{
+        const response=await api.fetchApi("/tela-director/film-library?"+new URLSearchParams({project}),{cache:"no-store"});
+        if(!response.ok)throw Error([404,405].includes(response.status)?"请重启 ComfyUI 以加载成片库。":await response.text());
+        if(!dialog.open)return;
+        const items=await response.json();
+        const ids=[...new Set(items.map(item=>item.shot).filter(Boolean))].sort();
+        for(const [value,label] of [["","全部成片"],["edits","拼接成片"],...ids.map(id=>[id,id+(id===current?" · 当前镜":"")])]){
+            const option=element("option",label);option.value=value;filter.append(option);
+        }
+        function render(){
+            list.replaceChildren();
+            const visible=items.filter(item=>!filter.value||(filter.value==="edits"?!item.shot:item.shot===filter.value));
+            if(!visible.length){
+                video.pause();video.removeAttribute("src");video.load();selectedPath=null;
+                viewer.textContent="这里还没有成片";return;
+            }
+            for(const item of visible){
+                const label=item.shot?[item.shot,item.label,item.title].filter(Boolean).join(" · "):item.label;
+                const b=element("button",label),time=new Date(item.updated*1000).toLocaleString();
+                b.type="button";b.setAttribute("aria-pressed","false");
+                b.append(element("small",time+(item.frames?" · "+(item.frames/24).toFixed(2)+" 秒":"")));
+                b.onclick=()=>{
+                    for(const row of list.children)row.setAttribute("aria-pressed",String(row===b));
+                    heading.textContent=label;
+                    timeline.textContent=item.timeline?.join(" → ")||"";
+                    timeline.hidden=!timeline.textContent;
+                    if(!viewer.contains(video))viewer.replaceChildren(heading,video,status,timeline);
+                    if(selectedPath===item.path && !video.error)return;
+                    selectedPath=item.path;
+                    status.textContent="正在加载视频…";
+                    video.src=mediaUrl("output",item.path);
+                    video.load();
+                };
+                list.append(b);
+                if(item.path===selectedPath)b.click();
+            }
+            if(!list.querySelector('[aria-pressed="true"]'))list.firstElementChild?.click();
+        }
+        filter.onchange=render;render();
+    }catch(e){viewer.textContent=e.message;}
+}

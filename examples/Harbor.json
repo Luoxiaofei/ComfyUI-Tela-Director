@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "project": "Harbor_Demo",
+  "title": "晨港",
+  "active": "S01",
+  "shared": {
+    "pictures": [],
+    "voices": []
+  },
+  "shots": [
+    {
+      "id": "S01",
+      "title": "晨光",
+      "mode": "cut",
+      "seconds": 5,
+      "seed": 42,
+      "take": 0,
+      "prompt": "Wide static shot of a quiet harbor at sunrise. A small sailboat crosses the golden reflection. Gentle waves and distant gulls."
+    },
+    {
+      "id": "S02",
+      "title": "驶向远处",
+      "mode": "continue",
+      "source": "S01",
+      "source_version": "selected",
+      "seconds": 3,
+      "seed": 43,
+      "take": 0,
+      "prompt": "The sailboat continues across the golden water in the same wide shot. The waves and distant gulls continue."
+    }
+  ]
+}

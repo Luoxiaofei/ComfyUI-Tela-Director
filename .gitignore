@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+*.bak
+.runtime/
+runtime/
+*.safetensors
+*.npy
+*.mp4
+.env
+
+# Only distribute the public samples
+/examples/*
+!/examples/Harbor.json
+/example_workflows/*
+!/example_workflows/Tela-H3_Episode_Director_V4_Desk.json
+*.wav
+*.mp3
+*.png
+*.jpg
+*.log
+*.zip

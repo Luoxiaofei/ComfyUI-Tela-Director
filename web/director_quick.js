@@ -1,0 +1,181 @@
+import {app} from "../../scripts/app.js";
+import {api} from "../../scripts/api.js";
+
+const actions=[
+    ["生成当前镜","只重做当前镜"],
+    ["生成待拍镜头","生成待拍镜头"],
+    ["拼接成片","只拼接已有版本"]
+];
+function el(tag,text){
+    const item=document.createElement(tag);
+    if(text)item.textContent=text;
+    return item;
+}
+
+// Only queue this director, its inputs and its result viewer.
+async function snapshot(node,action){
+    const packet=await app.graphToPrompt();
+    const graph=packet.output;
+    const users=Object.entries(graph).filter(([,n])=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
+    if(users.length!==1)throw Error("请把此导演台连接到一个启用的 #3 执行节点。");
+    const [id,target]=users[0], keep=new Set();
+    function include(key){
+        if(keep.has(key)||!graph[key])return;
+        keep.add(key);
+        for(const input of Object.values(graph[key].inputs))if(Array.isArray(input))include(String(input[0]));
+    }
+    include(id);
+    for(const [key,n] of Object.entries(graph)){
+        if(n.class_type==="PreviewAny"&&Object.values(n.inputs).some(x=>Array.isArray(x)&&String(x[0])===id))include(key);
+    }
+    packet.output=Object.fromEntries([...keep].map(key=>[key,structuredClone(graph[key])]));
+    const runner=packet.output[id].inputs,manifest=packet.output[String(node.id)].inputs;
+    const {plan,lora_stack,action:oldAction,...settings}=runner;
+    const loras=[],seen=new Set();
+    for(let link=lora_stack;link;){
+        const upstream=graph[link[0]];
+        if(seen.has(link[0])||upstream?.class_type!=="MieTelaAddLoRA")throw Error("无法读取执行节点连接的 LoRA 配置。");
+        seen.add(link[0]);
+        const {lora,strength,apply_mode,stack,extra_loras="[]"}=upstream.inputs;
+        if([lora,strength,apply_mode].some(Array.isArray))throw Error("预览需要 LoRA 节点的实际参数值。");
+        loras.unshift({lora,strength,apply_mode,extra_loras});link=stack;
+    }
+    const spec=JSON.parse(manifest.manifest);
+    if(action==="只重做当前镜"){
+        const current=spec.shots.find(s=>s.id===spec.active);
+        if(!current)throw Error("请先选择当前镜头。");
+        const parent=spec.shots.find(s=>s.id===current.source);
+        if(current.mode==="continue"&&current.source_version==="selected"&&parent?.take)current.source_version=parent.take;
+        spec.shots=[current];spec.selected=[current.id];
+    }
+    manifest.manifest=JSON.stringify(spec);
+    const res=await api.fetchApi("/tela-director/quick-plan",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({manifest:manifest.manifest,action,settings,loras})});
+    if(!res.ok)throw Error([404,405].includes(res.status)?"请先保存当前故事，再重启 ComfyUI 后端并刷新页面，以加载时间轴执行预览。":await res.text());
+    const rows=await res.json();
+    spec._director_confirmed=rows;
+    manifest.manifest=JSON.stringify(spec);runner.action=action;
+    return {rows,packet};
+}
+
+const jobs=new WeakMap();
+const activeJobs=new Map();
+for(const type of ["execution_start","execution_success","execution_error","execution_interrupted","tela-director.sampling","tela-director.stage"]){
+    api.addEventListener(type,event=>{
+        const data=event.detail||{},job=activeJobs.get(data.prompt_id);
+        if(!job)return;
+        if(type==="tela-director.stage"){
+            job.state=data.stage+(data.shot?" · "+data.shot:"");
+            job.stage=data.total>1?" · "+data.done+"/"+data.total+" 项已处理":"";
+            job.progress=null;
+        }else if(type==="tela-director.sampling"){
+            if(job.state==="执行中"||job.state==="生成镜头"||job.state.startsWith("生成镜头 · ")){
+                job.progress=data.max>0?Math.max(0,Math.min(1,data.value/data.max)):null;
+            }
+        }else if(type==="execution_start")job.state="正在准备";
+        else{
+            job.state=type==="execution_success"?"完成":type==="execution_interrupted"?"已中断":"失败 · "+(data.exception_message||"请查看队列");
+            job.progress=null;job.stage="";
+            activeJobs.delete(data.prompt_id);
+        }
+        job.paint();
+    });
+}
+
+export function quickActions(panel,toolbar,node,doc){
+    const buttons=el("div");buttons.className="quick-actions";toolbar.after(buttons);
+    const summary=el("div");summary.className="quick-summary";summary.setAttribute("role","status");
+    const initial="当前镜 "+doc.active+"　·　整集 "+doc.shots.length+" 镜";
+    buttons.after(summary);summary.textContent=initial;
+    const task=el("div");task.className="quick-task";task.setAttribute("role","status");task.hidden=true;summary.after(task);
+    function showJob(job){
+        job.paint=()=>{
+            task.hidden=false;task.textContent=job.label+" · "+job.state+(job.stage||"");
+            if(job.progress!=null||job.state==="执行中"||job.state.startsWith("生成镜头")||job.state==="正在准备"){
+                const bar=el("progress");bar.max=1;if(job.progress!=null)bar.value=job.progress;
+                task.append(bar,el("span",job.progress==null?"等待采样进度":Math.round(job.progress*100)+"%"));
+            }
+        };
+        job.paint();
+    }
+    const previous=jobs.get(node);
+    if(previous?.project===doc.project)showJob(previous);
+    else reconnect().catch(()=>{});
+    async function reconnect(){
+        const response=await api.fetchApi("/queue",{cache:"no-store"});
+        if(!response.ok)return;
+        const queue=await response.json();
+        if(!panel.isConnected||jobs.get(node)?.project===doc.project)return;
+        for(const [state,entries] of [["执行中",queue.queue_running],["已排队",queue.queue_pending]]){
+            for(const [,id,graph] of entries||[]){
+                const source=graph?.[String(node.id)];
+                const runner=Object.values(graph||{}).find(n=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
+                if(!runner||!source?.inputs.manifest)continue;
+                let plan;
+                try{plan=JSON.parse(source.inputs.manifest);}catch{continue;}
+                if(plan.project!==doc.project)continue;
+                const action=actions.find(([,value])=>value===runner.inputs.action)?.[0]||runner.inputs.action;
+                const label=runner.inputs.action==="只重做当前镜"?action+" · "+plan.active:action;
+                const job={project:doc.project,label,state};
+                jobs.set(node,job);activeJobs.set(id,job);showJob(job);
+                return;
+            }
+        }
+    }
+    let revision=0;
+    function shortlist(rows){
+        return rows.filter(r=>r.operation==="生成"||r.operation==="拼接").map(r=>r.id).join(" → ")||"没有需要执行的镜头";
+    }
+    async function preview(label,action){
+        const d=el("dialog");d.className="quick-dialog";d.setAttribute("aria-label",label);
+        const head=el("header"),body=el("section"),foot=el("footer"),close=el("button","取消"),send=el("button","确认提交");
+        close.type=send.type="button";send.disabled=true;close.onclick=()=>d.close();
+        head.append(el("h2",label));body.textContent="正在核对本次范围、来源和磁盘版本…";
+        foot.append(close,send);d.append(head,body,foot);panel.append(d);d.onclose=()=>d.remove();d.showModal();
+        try{
+            const {rows,packet}=await snapshot(node,action);
+            if(!d.open||!d.isConnected)return;
+            body.replaceChildren();
+            const pending=rows.filter(r=>r.operation==="生成"||r.operation==="拼接");
+            head.append(el("span",pending.length+" 镜"));
+            const scope=action==="只重做当前镜"?"按当前编辑镜头生成新版":action==="只拼接已有版本"?"按整集清单顺序拼接已有版本":"按整集检查，锁定版本和参数一致的最新版直接沿用";
+            body.append(el("p",scope));
+            for(const r of rows){
+                const line=el("div");line.className="quick-row";line.dataset.op=r.operation;
+                line.append(el("strong",r.id+" · "+(r.title||"未命名")),el("span",r.operation+" "+r.version));
+                if(r.parent)line.append(el("small","来源 "+r.parent.join("/")));
+                body.append(line);
+            }
+            summary.textContent=label+" · "+shortlist(rows);
+            if(!pending.length){body.append(el("p","没有需要执行的镜头。"));return;}
+            send.disabled=false;
+            send.onclick=async()=>{
+                if(send.disabled)return;send.disabled=true;
+                try{
+                    const result=await api.queuePrompt(0,packet);
+                    if(!result?.prompt_id)throw Error("未收到任务编号，请先核对 ComfyUI 队列。");
+                    const job={project:doc.project,label,state:"已排队"};
+                    jobs.set(node,job);activeJobs.set(result.prompt_id,job);showJob(job);
+                    summary.textContent="已提交 · "+label+" · "+shortlist(rows);
+                    d.close();
+                }catch(e){body.append(el("p","提交未确认，请核对队列："+(e.message||JSON.stringify(e))));}
+            };
+        }catch(e){body.textContent=e.message||String(e);}
+    }
+    for(const [label,action] of actions){
+        const b=el("button",label);b.type="button";buttons.append(b);
+        let timer;
+        const hint=()=>{
+            clearTimeout(timer);const rev=++revision;
+            if(action==="只重做当前镜"){summary.textContent=label+" · "+doc.active;return;}
+            if(action==="只拼接已有版本"){summary.textContent="整集拼接 · "+doc.shots.map(s=>s.id).join(" → ");return;}
+            summary.textContent="正在核对待拍镜头…";
+            timer=setTimeout(async()=>{
+                if(!panel.isConnected||rev!==revision)return;
+                try{const {rows}=await snapshot(node,action);if(rev===revision)summary.textContent="待拍 · "+shortlist(rows);}
+                catch(e){if(rev===revision)summary.textContent=e.message;}
+            },200);
+        };
+        b.onpointerenter=b.onfocus=hint;b.onclick=()=>{clearTimeout(timer);revision++;preview(label,action);};
+    }
+}
