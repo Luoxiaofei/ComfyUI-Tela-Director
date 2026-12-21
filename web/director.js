@@ -221,8 +221,8 @@ function mount(node){
         }
         panel.append(toolbar,track,plan);article.append(panel);
         if(desk()){
-            quickActions(panel,toolbar,node,doc);
-            button(toolbar,"成片库",()=>openFilms(host.shadowRoot,doc.project,current?.id));
+            const exportShot=quickActions(panel,toolbar,node,doc);
+            button(toolbar,"成片库",()=>openFilms(host.shadowRoot,doc.project,current?.id,exportShot));
             track.onscroll=()=>{if(article.contains(track))trackLeft=track.scrollLeft;};
         }
         track.className="track";plan.className="planview";plan.textContent="正在读取磁盘版本…";

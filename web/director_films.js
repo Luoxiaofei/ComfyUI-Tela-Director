@@ -7,7 +7,7 @@ function element(tag,text){
     return node;
 }
 
-export async function openFilms(host,project,current){
+export async function openFilms(host,project,current,exportShot){
     const dialog=element("dialog"),head=element("header"),title=element("h2","成片库");
     dialog.className="director-review film-library";
     dialog.setAttribute("aria-label","成片库");
@@ -22,6 +22,8 @@ export async function openFilms(host,project,current){
     video.controls=true;video.playsInline=true;video.preload="auto";
     const status=element("small");status.setAttribute("role","status");
     const heading=element("strong"), timeline=element("p");
+    const hd=element("button","高清放大 2×");
+    hd.type="button";hd.hidden=true;tools.append(hd);
     let selectedPath;
     const ready=()=>{status.textContent="";};
     video.oncanplay=video.onplaying=ready;
@@ -42,7 +44,7 @@ export async function openFilms(host,project,current){
             const option=element("option",label);option.value=value;filter.append(option);
         }
         function render(){
-            list.replaceChildren();
+            list.replaceChildren();hd.hidden=true;
             const visible=items.filter(item=>!filter.value||(filter.value==="edits"?!item.shot:item.shot===filter.value));
             if(!visible.length){
                 video.pause();video.removeAttribute("src");video.load();selectedPath=null;
@@ -52,6 +54,7 @@ export async function openFilms(host,project,current){
                 const label=item.shot?[item.shot,item.label,item.title].filter(Boolean).join(" · "):item.label;
                 const b=element("button",label),time=new Date(item.updated*1000).toLocaleString();
                 b.type="button";b.setAttribute("aria-pressed","false");
+                if(item.hd)b.append(element("small","已有高清 2×"));
                 if(item.preview)b.append(element("small","仅预览 · 无完整母版"));
                 if(item.derived)b.append(element("small","接缝版 · 来自 "+item.derived));
                 if(item.seconds!=null)b.append(element("small",(item.derived?"处理耗时 ":"生成耗时 ")+item.seconds.toFixed(1)+" 秒"));
@@ -59,6 +62,18 @@ export async function openFilms(host,project,current){
                 b.onclick=()=>{
                     for(const row of list.children)row.setAttribute("aria-pressed",String(row===b));
                     heading.textContent=label;
+                    hd.hidden=!item.shot||(!item.hd&&item.preview);
+                    hd.textContent=item.hd?"播放高清 2×":"高清放大 2×";
+                    hd.onclick=()=>{
+                        if(!item.hd){
+                            dialog.close();exportShot(item);return;
+                        }
+                        const high=selectedPath===item.path;
+                        selectedPath=high?item.path.replace(/shot\.mp4$/,"shot_2x.mp4"):item.path;
+                        hd.textContent=high?"返回原尺寸":"播放高清 2×";
+                        heading.textContent=label+(high?" · 高清 2×":"");
+                        video.src=mediaUrl("output",selectedPath);video.load();
+                    };
                     timeline.textContent=item.timeline?.join(" → ")||"";
                     timeline.hidden=!timeline.textContent;
                     if(!viewer.contains(video))viewer.replaceChildren(heading,video,status,timeline);

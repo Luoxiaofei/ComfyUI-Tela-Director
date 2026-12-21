@@ -205,6 +205,8 @@ export const deskTheme=`
 .desk .export-picker>button[aria-expanded=true]{border-color:#86d5be;background:#316358}
 .desk .export-menu:not([hidden]){display:grid;position:absolute;top:calc(100% + 5px);left:0;z-index:20;width:max-content;gap:3px;padding:5px;background:#1c2530;border:1px solid #475765;border-radius:8px;box-shadow:0 6px 18px #0007}
 .desk .export-menu button{background:transparent;border:1px solid transparent;text-align:left;padding:.55em .85em;color:#e3ebf3}
+.desk .export-menu button:last-child{border-top-color:#425464;border-radius:0 0 4px 4px}
+.desk .film-library nav button[hidden]{display:none}
 .desk .export-menu button:is(:hover,:focus-visible){background:#2c5048;border-color:#599b87}
 .desk .quick-dialog{box-sizing:border-box;width:min(660px,92vw);max-height:82vh;padding:16px;background:#20262f;color:#e1e8f0;border:1px solid #455564;border-radius:12px;font:14px/1.5 system-ui,sans-serif}
 .desk .quick-dialog section{max-height:52vh;overflow:auto}.desk .quick-row{display:grid;grid-template-columns:1fr auto;gap:.2em .7em;padding:.5em .25em;border-bottom:1px solid #37424d}.desk .quick-row small{grid-column:1/-1;color:#b0bdd0}

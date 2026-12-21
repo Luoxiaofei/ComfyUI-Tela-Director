@@ -412,6 +412,8 @@ NODE_DISPLAY_NAME_MAPPINGS={"TelaDirectorManifest":"故事与分镜清单","Tela
 NODE_CLASS_MAPPINGS.update(TelaDirectorManifestV2=Manifest, TelaEpisodeDirectorV2=DirectorV2)
 NODE_DISPLAY_NAME_MAPPINGS.update(TelaDirectorManifestV2="分镜导演台 V2", TelaEpisodeDirectorV2="导演台 V2 · 执行与剪辑")
 
+from . import shot_hd
+NODE_CLASS_MAPPINGS["TelaDirectorShotHD"]=shot_hd.ShotHD
 from .refinish import Refinish
 NODE_CLASS_MAPPINGS["TelaDirectorRefinish"]=Refinish
 
@@ -470,6 +472,14 @@ if getattr(PromptServer,"instance",None) is not None:
         except (ValueError, TypeError, KeyError) as exc:
             raise web.HTTPBadRequest(text=str(exc))
 
+    @PromptServer.instance.routes.post("/tela-director/shot-hd-plan")
+    async def director_shot_hd_preview(request):
+        try:
+            rows=await asyncio.to_thread(shot_hd.preview,await request.json())
+            return web.json_response(rows)
+        except (KeyError,TypeError,OSError,ValueError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
     @PromptServer.instance.routes.get("/tela-director/film-library")
     async def director_film_library(request):
         try:
@@ -486,6 +496,7 @@ if getattr(PromptServer,"instance",None) is not None:
                 return
             items.append(dict(path=(Path("Tela_Director")/project/path.relative_to(root)).as_posix(),
                               label="高清成片 2×" if meta.get("scale")==2 else label,shot=shot,
+                              hd=bool(shot and (path.parent/shot_hd.FILE).is_file()),
                               derived=meta.get("derived_from"),seconds=meta.get("total_seconds"),preview=bool(shot and not complete(path.parent)),title=(meta.get("shot_plan") or {}).get("title"),
                               frames=meta.get("frames"),updated=updated,
                               timeline=[row["shot"] for row in meta.get("timeline",[])]))

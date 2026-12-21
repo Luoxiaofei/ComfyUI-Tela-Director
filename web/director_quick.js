@@ -3,7 +3,8 @@ import {api} from "../../scripts/api.js";
 
 const original="只拼接已有版本";
 const hd="高清拼接已有版本（RelayVSR 2×）";
-const exportsList=[["原尺寸拼接",original],["高清拼接 · RelayVSR 2×",hd]];
+const separate="勾选镜头分别放大 2×";
+const exportsList=[["原尺寸拼接",original],["高清拼接 · RelayVSR 2×",hd],[separate,separate]];
 const actions=[
     ["生成当前镜","只重做当前镜"],
     ["生成待拍镜头","生成待拍镜头"]
@@ -15,9 +16,23 @@ function el(tag,text){
 }
 
 // Only queue this director, its inputs and its result viewer.
-async function snapshot(node,action){
+async function snapshot(node,action,single){
     const packet=await app.graphToPrompt();
     const graph=packet.output;
+    if(action===separate){
+        const spec=JSON.parse(graph[String(node.id)].inputs.manifest);
+        const chosen=new Set(spec.selected||[]);
+        const shots=single?[{id:single.shot,take:Number(single.label.slice(1))}]:
+            spec.shots.filter(s=>chosen.has(s.id)).map(s=>({id:s.id,take:s.take||0}));
+        if(!shots.length)throw Error("请先在「勾选镜头」中选择需要放大的镜头。");
+        const res=await api.fetchApi("/tela-director/shot-hd-plan",{method:"POST",headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({project:spec.project,shots})});
+        if(!res.ok)throw Error([404,405].includes(res.status)?"请重启 ComfyUI 后端并刷新网页，以加载单镜高清功能。":await res.text());
+        const rows=await res.json();
+        const request=JSON.stringify({project:spec.project,shots:rows.map(({id,take})=>({id,take}))});
+        packet.output={[String(node.id)]:{class_type:"TelaDirectorShotHD",inputs:{request}}};
+        return {rows,packet};
+    }
     const users=Object.entries(graph).filter(([,n])=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
     if(users.length!==1)throw Error("请把此导演台连接到一个启用的 #3 执行节点。");
     const [id,target]=users[0], keep=new Set();
@@ -90,7 +105,7 @@ for(const type of ["execution_start","execution_success","execution_error","exec
         const data=event.detail||{},job=activeJobs.get(data.prompt_id);
         if(!job)return;
         if(type==="tela-director.stage"){
-            if(job.refinish&&data.stage.startsWith("已保存"))job.saved=data.stage;
+            if(data.stage.startsWith("已保存"))job.saved=data.stage;
             job.state=data.stage+(data.shot?" · "+data.shot:"");
             job.stage=data.total>1?" · "+data.done+"/"+data.total+" 项已处理":"";
             job.progress=null;
@@ -136,11 +151,11 @@ export function quickActions(panel,toolbar,node,doc){
         for(const [state,entries] of [["执行中",queue.queue_running],["已排队",queue.queue_pending]]){
             for(const [,id,graph] of entries||[]){
                 const source=graph?.[String(node.id)];
-                const entry=Object.values(graph||{}).find(n=>n.class_type==="TelaDirectorRefinish");
+                const entry=Object.values(graph||{}).find(n=>["TelaDirectorRefinish","TelaDirectorShotHD"].includes(n.class_type));
                 if(entry){
                     const data=JSON.parse(entry.inputs.request);
                     if(data.project===doc.project){
-                        const job={project:doc.project,label:data.shot+" · 重新处理接缝",state,refinish:true};
+                        const job={project:doc.project,label:data.shot?data.shot+" · 重新处理接缝":"单镜高清放大",state};
                         jobs.set(node,job);activeJobs.set(id,job);showJob(job);return;
                     }
                     continue;
@@ -159,31 +174,33 @@ export function quickActions(panel,toolbar,node,doc){
         }
     }
     let revision=0;
+    const pendingRow=r=>["生成","拼接","放大"].includes(r.operation);
     function shortlist(rows){
-        return rows.filter(r=>r.operation==="生成"||r.operation==="拼接").map(r=>r.id).join(" → ")||"没有需要执行的镜头";
+        return rows.filter(pendingRow).map(r=>r.id).join(" → ")||"没有需要执行的镜头";
     }
-    async function preview(label,action){
+    async function preview(label,action,single){
         const d=el("dialog");d.className="quick-dialog";d.setAttribute("aria-label",label);
         const head=el("header"),body=el("section"),foot=el("footer"),close=el("button","取消"),send=el("button","确认提交");
         close.type=send.type="button";send.disabled=true;close.onclick=()=>d.close();
         head.append(el("h2",label));body.textContent="正在核对本次范围、来源和磁盘版本…";
         foot.append(close,send);d.append(head,body,foot);panel.append(d);d.onclose=()=>d.remove();d.showModal();
         try{
-            const {rows,packet}=await snapshot(node,action);
+            const {rows,packet}=await snapshot(node,action,single);
             if(!d.open||!d.isConnected)return;
             body.replaceChildren();
-            const pending=rows.filter(r=>r.operation==="生成"||r.operation==="拼接");
+            const pending=rows.filter(pendingRow);
             head.append(el("span",pending.length+" 镜"));
-            const scope=action==="只重做当前镜"?"按当前编辑镜头生成新版":action===hd?"按整集顺序将已有母版宽高各放大 2 倍，另存高清成片。需要 RelayVSR 模型，不重新生成镜头。":action===original?"按整集顺序以原尺寸拼接已有版本":"按整集检查，锁定版本和参数一致的最新版直接沿用";
+            const scope=action===separate?"使用 RelayVSR 逐镜导出独立的 shot_2x.mp4，不拼接。已有高清版本会跳过。":action==="只重做当前镜"?"按当前编辑镜头生成新版":action===hd?"按整集顺序将已有母版宽高各放大 2 倍，另存高清成片。需要 RelayVSR 模型，不重新生成镜头。":action===original?"按整集顺序以原尺寸拼接已有版本":"按整集检查，锁定版本和参数一致的最新版直接沿用";
             body.append(el("p",scope));
             for(const r of rows){
                 const line=el("div");line.className="quick-row";line.dataset.op=r.operation;
                 line.append(el("strong",r.id+" · "+(r.title||"未命名")),el("span",r.operation+" "+r.version));
+                if(r.size)line.append(el("small",r.size));
                 if(r.parent)line.append(el("small","来源 "+r.parent.join("/")));
                 body.append(line);
             }
             summary.textContent=label+" · "+shortlist(rows);
-            if(!pending.length){body.append(el("p","没有需要执行的镜头。"));return;}
+            if(!pending.length){send.hidden=true;close.textContent="关闭";body.append(el("p",action===separate?"已有高清版本，无需重复放大。":"没有需要执行的镜头。"));return;}
             send.disabled=false;
             send.onclick=async()=>{
                 if(send.disabled)return;send.disabled=true;
@@ -250,4 +267,5 @@ export function quickActions(panel,toolbar,node,doc){
             target.focus();
         }
     };
+    return item=>preview("单镜高清放大 · RelayVSR 2×",separate,item);
 }
