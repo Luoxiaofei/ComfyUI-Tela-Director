@@ -132,7 +132,7 @@ export const deskTheme=`
 .desk .story-head{border:0;margin:0;padding:.22em 0 .55em;gap:.55em;position:relative}
 .desk .story-head h2{font-size:1.35em;letter-spacing:.02em;margin-right:auto}
 .desk .story-commands{position:relative;margin:0}
-.desk .story-commands>summary,.desk .board-tools>details>summary,.desk .story-head>button{list-style:none;border:1px solid #414d5a;border-radius:.45em;background:#252d38;padding:.28em .68em;color:#ced8e6;font-size:.87em;cursor:pointer}
+.desk .story-commands>summary,.desk .story-head>button{list-style:none;border:1px solid #414d5a;border-radius:.45em;background:#252d38;padding:.28em .68em;color:#ced8e6;font-size:.87em;cursor:pointer}
 .desk .story-commands[open]>div{position:absolute;z-index:5;right:0;min-width:9em;background:#212833;border:1px solid #465263;border-radius:.5em;padding:.3em;box-shadow:0 5px 18px #0005}
 .desk .story-commands button{display:block;width:100%;border:0;text-align:left;background:transparent;padding:.42em .6em}
 .desk .shared-panel{margin:.1em 0 .7em;padding:.25em .55em;border-block:1px solid #333e48}
@@ -140,7 +140,26 @@ export const deskTheme=`
 .desk .board-tools{margin:0 0 .55em;gap:.4em;align-items:center}.desk .board-tools h3{margin:0 .5em 0 0}
 .desk .board-tools>strong{color:#a7b6c7;font-size:.82em;margin-right:auto}
 .desk .board-tools>button{font-size:.8em;padding:.25em .55em;border-color:transparent;background:#29323e}
-.desk .board-tools>details{margin:0}.desk .board-tools>details[open]{order:2;width:100%}.desk .board-tools>details[open]>summary{display:inline-block}
+.desk .board-tools>button[aria-expanded=true],.desk .batch-picker .batch-done{background:#26534b;border-color:#559786;color:#e3fff6}
+.desk .board-tools>button:hover,.desk .batch-picker button:hover{border-color:#89c3bd;background:#344650}
+.desk .batch-picker,.desk .story-board>.planview{margin:0 0 .65em;padding:.65em;background:#151c24;border:1px solid #364450;border-radius:.55em}
+.desk .batch-picker[hidden],.desk .planview[hidden]{display:none}
+.desk .batch-picker nav{gap:.45em;margin:0 0 .55em}
+.desk .batch-picker nav button{padding:.24em .65em;font-size:.85em}
+.desk .batch-picker nav small{color:#a5b6c5}
+.desk .batch-picker .batch-done{margin-left:auto}
+.desk .batch-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(11em,1fr));gap:.45em;max-height:15em;overflow:auto;overscroll-behavior:contain;padding:2px}
+.desk .batch-grid button{display:flex;align-items:center;text-align:left;gap:.65em;min-width:0;border:1px solid #3a4655;border-radius:.48em;padding:.52em .65em;background:#242d39;user-select:none}
+.desk .batch-grid button[aria-pressed=true]{background:#1d403d;border-color:#55af9f}
+.desk .batch-grid button[aria-pressed=true]:hover{background:#26524d;border-color:#8ce2d1}
+.desk .batch-grid button:focus-visible{outline:2px solid #aad4ff}
+.desk .batch-grid button>div{min-width:0;flex:1}
+.desk .batch-grid button :is(strong,div>span){display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.88em}
+.desk .batch-grid button div>span{color:#bcccd7;font-size:.82em}
+.desk .batch-grid button small{margin-left:.55em;color:#b7d4ff;font-weight:normal}
+.desk .batch-mark{display:grid;place-content:center;flex:none;width:1.18em;height:1.18em;border:1px solid #8394a6;border-radius:.28em}
+.desk [aria-pressed=true]>.batch-mark{background:#84dfc8;border-color:#84dfc8;color:#0d3029}
+.desk [aria-pressed=true]>.batch-mark:before{content:"✓";font-weight:800}
 .desk .track .current{outline:2px solid #7dd7c0}.desk .track button:not(.timeline-join){border-radius:.45em;overflow:hidden;font-size:.85em}
 .desk .desk-tools small{color:#a8d9cb;background:#213831;border-radius:.35em;padding:.18em .45em;font:600 .85em/1.4 Consolas,monospace}
 .desk .desk-tools{justify-content:flex-start}.desk .desk-tools label{margin-left:auto}.desk .desk-tools>button{font-size:.82em}

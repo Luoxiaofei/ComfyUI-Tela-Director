@@ -11,6 +11,87 @@ function fold(title, open = false) {
     return section;
 }
 
+// Keep the picker mounted while selecting so scroll, keyboard focus and video previews survive.
+export function batchPicker({toolbar,track,plan,count,doc,current,picked,read,write,preview,state}){
+    const picker=element("section"), tools=element("nav"), grid=element("div");
+    picker.className="batch-picker";grid.className="batch-grid";
+    picker.append(tools,grid);
+    const cards=[],ids=doc.shots.map(s=>s.id);
+    let anchor=null;
+    function control(parent,text,fn){
+        const b=element("button",text);b.type="button";b.onclick=fn;parent.append(b);return b;
+    }
+    function sync(){
+        count.textContent="已选 "+ids.filter(id=>picked.has(id)).length+" / "+ids.length+" 镜";
+        cards.forEach((card,i)=>card.setAttribute("aria-pressed",String(picked.has(ids[i]))));
+        for(const tile of track.querySelectorAll("[data-shot-id]")){
+            tile.classList.toggle("picked",picked.has(tile.dataset.shotId));
+        }
+    }
+    function choose(values){
+        const live=read();
+        if(live.project!==doc.project)return;
+        picked.clear();
+        for(const id of values)picked.add(id);
+        live.selected=ids.filter(id=>picked.has(id));
+        write(live);sync();
+    }
+    const panels={pick:[picker,"勾选镜头","收起勾选"],plan:[plan,"执行计划","收起计划"]};
+    const toggles={};
+    function show(key){
+        state.open=key;
+        for(const [name,[body,label,close]] of Object.entries(panels)){
+            const visible=name===key;
+            body.hidden=!visible;
+            toggles[name].textContent=visible?close+"  ▴":label+"  ▾";
+            toggles[name].setAttribute("aria-expanded",String(visible));
+        }
+        if(key==="plan")preview();
+        if(key==="pick")grid.scrollTop=state.scroll;
+    }
+    for(const [name,[body]] of Object.entries(panels)){
+        body.id="director-"+name;
+        const b=control(toolbar,"",()=>show(state.open===name?null:name));
+        b.setAttribute("aria-controls",body.id);toggles[name]=b;
+    }
+    function shortcut(text,get){control(tools,text,()=>{anchor=null;choose(get());});}
+    shortcut("全选",()=>ids);
+    shortcut("仅当前镜",()=>current?[current.id]:[]);
+    shortcut("反选",()=>ids.filter(id=>!picked.has(id)));
+    shortcut("清空",()=>[]);
+    tools.append(element("small","点击卡片勾选，按住 Shift 连选"));
+    control(tools,"完成 ✓",()=>{show(null);toggles.pick.focus({preventScroll:true});}).className="batch-done";
+    for(const [i,s] of doc.shots.entries()){
+        const card=control(grid,"",event=>{
+            const next=new Set(picked);
+            const range=event.shiftKey&&anchor!==null;
+            const first=range?anchor:i;
+            const add=range?picked.has(ids[first]):!picked.has(s.id);
+            for(let j=Math.min(first,i);j<=Math.max(first,i);j++){
+                if(add)next.add(ids[j]);else next.delete(ids[j]);
+            }
+            if(!range)anchor=i;
+            choose(next);
+        });
+        const mark=element("span"),text=element("div"),title=element("strong",s.id);
+        mark.setAttribute("aria-hidden","true");mark.className="batch-mark";
+        if(s===current)title.append(element("small","当前"));
+        text.append(title,element("span",s.title||({continue:"续拍",cut:"独立镜头",keyframes:"首尾帧"})[s.mode]));
+        card.append(mark,text);card.title=s.id+" · "+(s.title||"");
+        cards.push(card);
+    }
+    count.setAttribute("aria-live","polite");
+    grid.onscroll=()=>{if(grid.isConnected&&!picker.hidden)state.scroll=grid.scrollTop;};
+    toolbar.after(picker,plan);
+    toolbar.parentElement.onkeydown=e=>{
+        if(e.key==="Escape"&&state.open&&!e.target.closest("dialog")){
+            e.preventDefault();e.stopPropagation();
+            const active=toggles[state.open];show(null);active.focus({preventScroll:true});
+        }
+    };
+    sync();show(state.open);
+}
+
 // Mirrors plan.geometry for drafts whose continuation source is still empty.
 export function draftFrames(shot,seconds=shot.seconds){
     if(shot.imported_frames)return shot.imported_frames;
@@ -23,10 +104,8 @@ export function draftFrames(shot,seconds=shot.seconds){
 
 export function arrangeDesk({article, main, aside, editor, nav, row, times, ref, prompt, shot, doc, node, labels}) {
     article.classList.add("desk");
-    const list = fold("分镜列表与勾选 · " + doc.shots.length + " 镜");
-    list.append(aside);
-    const batch=article.querySelector(".board-tools");
-    if(batch){batch.append(list);list.querySelector("summary").textContent="勾选镜头";}else main.before(list);
+    // The desk uses the batch picker above the timeline instead of the legacy sidebar.
+    aside.remove();
     const tools = element("div");
     tools.className = "desk-tools";
     const name=row.querySelector("input").closest("label");

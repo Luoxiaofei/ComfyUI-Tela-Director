@@ -5,7 +5,7 @@ import { cleanupDialog, reviewPanel, reviewIndex, timelineJoins } from "./direct
 import { colorEditor, paintPrompt, deskTheme } from "./director_appearance.js";
 import { cardPanel } from "./director_cards.js";
 import { initialize, compile, editSlots, restoreShared, assignRole } from "./director_slots.js";
-import { arrangeDesk, draftFrames } from "./director_desk.js";
+import { arrangeDesk, draftFrames, batchPicker } from "./director_desk.js";
 import { timelineMedia, shotMedia, sharedImages } from "./director_media.js";
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
@@ -206,21 +206,23 @@ function mount(node){
         dom.options.getMinHeight=()=>440;
         host.style.containerType="size";
     }
-    let trackLeft=0;
+    let trackLeft=0,batchState={};
     function selectionPanel(doc,current){
         const panel=el("section"),toolbar=el("nav"),track=el("div"),plan=el("div");
         const picked=new Set(doc.selected||[]);
         if(desk()){panel.className="story-board";toolbar.className="board-tools";toolbar.append(el("h3","分镜时间轴"));}
         function choose(ids){const m=read();m.selected=ids;write(m);draw();}
-        toolbar.append(el("strong","勾选 "+picked.size+" / "+doc.shots.length+" 镜"));
-        button(toolbar,"全选",()=>choose(doc.shots.map(s=>s.id)));
-        button(toolbar,"仅当前镜",()=>choose(current?[current.id]:[]));
-        button(toolbar,"清空勾选",()=>choose([]));
+        const count=el("strong","勾选 "+picked.size+" / "+doc.shots.length+" 镜");
+        toolbar.append(count);
+        if(!desk()){
+            button(toolbar,"全选",()=>choose(doc.shots.map(s=>s.id)));
+            button(toolbar,"仅当前镜",()=>choose(current?[current.id]:[]));
+            button(toolbar,"清空勾选",()=>choose([]));
+        }
         panel.append(toolbar,track,plan);article.append(panel);
         if(desk()){
             quickActions(panel,toolbar,node,doc);
             button(toolbar,"成片库",()=>openFilms(host.shadowRoot,doc.project,current?.id));
-            const summary=el("details");summary.append(el("summary","执行计划"),plan);toolbar.append(summary);
             track.onscroll=()=>{if(article.contains(track))trackLeft=track.scrollLeft;};
         }
         track.className="track";plan.className="planview";plan.textContent="正在读取磁盘版本…";
@@ -239,6 +241,7 @@ function mount(node){
                 const item=button(track,shot.id+" · "+(desk()?(shot.title||modes[shot.mode]):modes[shot.mode])+"\n"+(frames?start.toFixed(2)+"–"+(cursor/24).toFixed(2)+" s":"时长待设置"),()=>{
                     const m=read();m.active=shot.id;write(m);draw();
                 });
+                item.dataset.shotId=shot.id;
                 item.style.width=Math.max(125,frames/24*32)+"px";
                 item.title=(shot.title||shot.id)+" · 计划 "+frames+" 帧"+(shot.mode==="continue"?" · 接 "+shot.source:"");
                 thumbnails?.add(item,shot);
@@ -252,18 +255,29 @@ function mount(node){
             return cursor;
         }
         if(desk())renderTrack(new Map(doc.shots.map(s=>[s.id,draftFrames(s)])));
-        async function preview(){
-            const res=await api.fetchApi("/tela-director/selection-preview",{method:"POST",body:JSON.stringify(doc),headers:{"Content-Type":"application/json"}});
+        let requestId=0;
+        async function preview(id){
+            const res=await api.fetchApi("/tela-director/selection-preview",{method:"POST",body:JSON.stringify(desk()?read():doc),headers:{"Content-Type":"application/json"}});
             if(!res.ok)throw Error(await res.text());
             const data=await res.json();
-            if(!article.contains(panel))return;
+            if(!article.contains(panel)||id!==requestId)return;
             const spans=new Map(data.spans);
             const cursor=desk()?Array.from(spans.values()).reduce((a,b)=>a+b,0):renderTrack(spans);
             plan.textContent="整集计划 "+cursor+" 帧 / "+(cursor/24).toFixed(2)+" 秒（24 fps）\n生成顺序及来源："+data.generate.join(" → ")+"\n试拼已有版本："+data.edit.join(" → ");
         }
-        preview().catch(e=>{plan.textContent=String(e);if(article.contains(panel)){
-            const span=article.querySelector(".shot-span");if(span&&!desk())span.textContent="帧数暂不可用，见执行计划";
-        }});
+        function loadPreview(){
+            const id=++requestId;
+            plan.textContent="正在读取磁盘版本…";
+            preview(id).catch(e=>{
+                if(id!==requestId||!article.contains(panel))return;
+                plan.textContent=String(e);
+                const span=article.querySelector(".shot-span");if(span&&!desk())span.textContent="帧数暂不可用，见执行计划";
+            });
+        }
+        if(desk()){
+            if(batchState.project!==doc.project)batchState={project:doc.project,open:null,scroll:0};
+            batchPicker({toolbar,track,plan,count,doc,current,picked,read,write,preview:loadPreview,state:batchState});
+        }else loadPreview();
     }
     function draw(){
         releaseEditors.forEach(fn=>fn());releaseEditors=[];
@@ -331,7 +345,7 @@ function mount(node){
         const main=el("main"),aside=el("aside"),editor=el("section");main.append(aside,editor);article.append(main);
         const current=doc.shots.find(x=>x.id===doc.active)||doc.shots[0];
         if(v2){selectionPanel(doc,current);article.append(main);}
-        for(const [idx,s] of doc.shots.entries()){
+        if(!desk())for(const [idx,s] of doc.shots.entries()){
             let target=aside;
             if(v2){
                 target=el("div");target.className="pickrow";aside.append(target);
@@ -395,6 +409,8 @@ function mount(node){
                 const time=item.lastChild.textContent.split("\n").pop();
                 item.lastChild.textContent=id+" · "+name+"\n"+time;
             }
+            const caption=article.querySelectorAll(".batch-grid button div>span")[doc.shots.indexOf(current)];
+            if(caption)caption.textContent=name||modes[current.mode];
             const entry=aside.querySelector(".active");
             if(entry)entry.textContent=(doc.shots.indexOf(current)+1)+". "+id+" · "+name;
         });
