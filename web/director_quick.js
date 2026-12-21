@@ -1,10 +1,12 @@
 import {app} from "../../scripts/app.js";
 import {api} from "../../scripts/api.js";
 
+const original="只拼接已有版本";
+const hd="高清拼接已有版本（RelayVSR 2×）";
+const exportsList=[["原尺寸拼接",original],["高清拼接 · RelayVSR 2×",hd]];
 const actions=[
     ["生成当前镜","只重做当前镜"],
-    ["生成待拍镜头","生成待拍镜头"],
-    ["拼接成片","只拼接已有版本"]
+    ["生成待拍镜头","生成待拍镜头"]
 ];
 function el(tag,text){
     const item=document.createElement(tag);
@@ -49,8 +51,10 @@ async function snapshot(node,action){
         spec.shots=[current];spec.selected=[current.id];
     }
     manifest.manifest=JSON.stringify(spec);
+    // Both exports use the same take list. Only the queued action selects the encoder.
+    const planAction=action===hd?original:action;
     const res=await api.fetchApi("/tela-director/quick-plan",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({manifest:manifest.manifest,action,settings,loras})});
+        body:JSON.stringify({manifest:manifest.manifest,action:planAction,settings,loras})});
     if(!res.ok)throw Error([404,405].includes(res.status)?"请先保存当前故事，再重启 ComfyUI 后端并刷新页面，以加载时间轴执行预览。":await res.text());
     const rows=await res.json();
     spec._director_confirmed=rows;
@@ -146,7 +150,7 @@ export function quickActions(panel,toolbar,node,doc){
                 let plan;
                 try{plan=JSON.parse(source.inputs.manifest);}catch{continue;}
                 if(plan.project!==doc.project)continue;
-                const action=actions.find(([,value])=>value===runner.inputs.action)?.[0]||runner.inputs.action;
+                const action=[...actions,...exportsList].find(([,value])=>value===runner.inputs.action)?.[0]||runner.inputs.action;
                 const label=runner.inputs.action==="只重做当前镜"?action+" · "+plan.active:action;
                 const job={project:doc.project,label,state};
                 jobs.set(node,job);activeJobs.set(id,job);showJob(job);
@@ -170,7 +174,7 @@ export function quickActions(panel,toolbar,node,doc){
             body.replaceChildren();
             const pending=rows.filter(r=>r.operation==="生成"||r.operation==="拼接");
             head.append(el("span",pending.length+" 镜"));
-            const scope=action==="只重做当前镜"?"按当前编辑镜头生成新版":action==="只拼接已有版本"?"按整集清单顺序拼接已有版本":"按整集检查，锁定版本和参数一致的最新版直接沿用";
+            const scope=action==="只重做当前镜"?"按当前编辑镜头生成新版":action===hd?"按整集顺序将已有母版宽高各放大 2 倍，另存高清成片。需要 RelayVSR 模型，不重新生成镜头。":action===original?"按整集顺序以原尺寸拼接已有版本":"按整集检查，锁定版本和参数一致的最新版直接沿用";
             body.append(el("p",scope));
             for(const r of rows){
                 const line=el("div");line.className="quick-row";line.dataset.op=r.operation;
@@ -200,7 +204,6 @@ export function quickActions(panel,toolbar,node,doc){
         const hint=()=>{
             clearTimeout(timer);const rev=++revision;
             if(action==="只重做当前镜"){summary.textContent=label+" · "+doc.active;return;}
-            if(action==="只拼接已有版本"){summary.textContent="整集拼接 · "+doc.shots.map(s=>s.id).join(" → ");return;}
             summary.textContent="正在核对待拍镜头…";
             timer=setTimeout(async()=>{
                 if(!panel.isConnected||rev!==revision)return;
@@ -210,4 +213,41 @@ export function quickActions(panel,toolbar,node,doc){
         };
         b.onpointerenter=b.onfocus=hint;b.onclick=()=>{clearTimeout(timer);revision++;preview(label,action);};
     }
+    const group=el("div"),toggle=el("button","拼接成片 ▾"),menu=el("div");
+    group.className="export-picker";menu.className="export-menu";
+    toggle.type="button";menu.id="director-export-options";
+    toggle.setAttribute("aria-controls",menu.id);
+    menu.setAttribute("role","group");menu.setAttribute("aria-label","拼接方式");
+    group.append(toggle,menu);buttons.append(group);
+    function expand(open){
+        menu.hidden=!open;
+        toggle.setAttribute("aria-expanded",String(open));
+        toggle.textContent=open?"拼接成片 ▴":"拼接成片 ▾";
+    }
+    expand(false);
+    toggle.onfocus=toggle.onpointerenter=()=>{
+        revision++;
+        summary.textContent="整集拼接 · "+doc.shots.map(s=>s.id).join(" → ");
+    };
+    toggle.onclick=()=>{toggle.focus({preventScroll:true});expand(menu.hidden);};
+    for(const [label,action] of exportsList){
+        const option=el("button",label);option.type="button";
+        option.onclick=()=>{
+            expand(false);
+            toggle.focus({preventScroll:true});
+            preview(label,action);
+        };
+        menu.append(option);
+    }
+    group.addEventListener("focusout",e=>{if(!group.contains(e.relatedTarget))expand(false);});
+    group.onkeydown=e=>{
+        if(e.key==="Escape"&&!menu.hidden){
+            e.preventDefault();e.stopPropagation();expand(false);toggle.focus();
+        }else if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+            e.preventDefault();e.stopPropagation();expand(true);
+            const next=e.key==="ArrowDown"?e.target.nextElementSibling: e.target.previousElementSibling;
+            const target=next?.parentElement===menu?next:e.key==="ArrowDown"?menu.firstElementChild:menu.lastElementChild;
+            target.focus();
+        }
+    };
 }
