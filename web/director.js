@@ -87,6 +87,13 @@ function mount(node){
     const raw=node.widgets.find(w=>w.name==="manifest");
     if(!raw)return;
     const host=el("div"),shadow=host.attachShadow({mode:"open"});
+    // Let local file handlers and native text paste run before the canvas sees them.
+    for(const type of ["paste","keydown","keyup"]){
+        shadow.addEventListener(type,e=>{
+            if(!e.target.matches?.("textarea,input:not([type=checkbox]):not([type=button]),[contenteditable=true]"))return;
+            if(type==="paste"||((e.ctrlKey||e.metaKey)&&e.key?.toLowerCase()==="v"))e.stopPropagation();
+        });
+    }
     host.style.cssText="height:100%;width:100%;min-height:440px;pointer-events:auto";
     const style=el("style");
     style.textContent=`
@@ -316,7 +323,7 @@ function mount(node){
             header.className="story-head";
             const commands=el("details");commands.className="story-commands";
             commands.append(el("summary","故事管理"));
-            button(header,"清理历史母版…",()=>cleanupDialog(article,()=>JSON.parse(raw.value),refresh));
+            button(header,"清理画面缓存…",()=>cleanupDialog(article,()=>JSON.parse(raw.value),refresh));
             const menu=el("div");menu.append(...header.querySelectorAll("button"));commands.append(menu);header.append(commands);
             commands.addEventListener("focusout",e=>{if(!commands.contains(e.relatedTarget))commands.open=false;});
             commands.onkeydown=e=>{if(e.key==="Escape"){commands.open=false;commands.querySelector("summary").focus();}};

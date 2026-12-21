@@ -79,13 +79,46 @@ function compare(host,doc,s,index,adopt){
     const listen=button(controls,"听右版",()=>{players[0].muted=!players[0].muted;players[1].muted=!players[0].muted;listen.textContent=players[0].muted?"听左版":"听右版";});
     d.addEventListener("close",stop);update();
 }
+async function runCache({ticket},msg,task={}){
+    if(!ticket)throw Error("未取得缓存任务，请重启 ComfyUI 并刷新网页。");
+    const output={frame_cache:{class_type:"TelaDirectorFrameCache",inputs:{ticket}}};
+    const job=await api.queuePrompt(0,{output,workflow:{nodes:[],links:[],version:0.4}});
+    const id=job?.prompt_id;
+    if(!id)throw Error("缓存任务提交失败，请检查队列。");
+    const progress=e=>{
+        if(task.stopping||e.detail?.prompt_id!==id)return;
+        const {stage,shot,done,total}=e.detail;
+        msg.textContent=[stage,shot,total?String(done+1)+"/"+total:""].filter(Boolean).join(" · ");
+    };
+    api.addEventListener("tela-director.stage",progress);
+    try{
+        const start=Date.now();
+        while(Date.now()-start<7200000){
+            await new Promise(resolve=>setTimeout(resolve,1500));
+            const history=await json("/history/"+encodeURIComponent(id));
+            const status=history[id]?.status;
+            if(!status)continue;
+            if(status.completed && status.status_str==="success")return history[id]?.outputs?.frame_cache?.text?.[0];
+            const err=status.messages?.find(([type])=>type==="execution_error");
+            throw Error(err?.[1]?.exception_message||"任务已中断，请重新检查缓存状态。");
+        }
+        throw Error("暂未取得结果，请查看 ComfyUI 队列。");
+    }finally{api.removeEventListener("tela-director.stage",progress);}
+}
 async function seam(host,project,left,lv,right,rv,index){
     const d=modal(host,left+" / "+fmt(lv)+" → "+right+" / "+fmt(rv)),msg=el("p","正在读取前后各一秒的画面和声音…");d.append(msg);
     let url;const controller=new AbortController();
     d.addEventListener("close",()=>{controller.abort();if(url)URL.revokeObjectURL(url);});
     try{
-        const res=await api.fetchApi("/tela-director/seam?"+new URLSearchParams({project,left,lv,right,rv}),{signal:controller.signal});
-        if(!res.ok)throw Error(await res.text());
+        const load=()=>api.fetchApi("/tela-director/seam?"+new URLSearchParams({project,left,lv,right,rv}),{signal:controller.signal});
+        let res=await load();
+        if(res.status===202){
+            msg.textContent="正在排队恢复接缝画面…";
+            await runCache(await res.json(),msg);
+            if(!d.isConnected)return;
+            res=await load();
+        }
+        if(!res.ok||res.status===202)throw Error(await res.text());
         const clip=await res.blob();if(!d.isConnected)return;
         url=URL.createObjectURL(clip);const v=el("video");v.controls=true;v.loop=true;v.src=url;v.playsInline=true;
         const boundary=Math.min(24,index[left][lv].frames);
@@ -243,42 +276,118 @@ export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,re
 }
 
 export async function cleanupDialog(host,read,refresh){
-    const manifest=read(), project=manifest.project;
-    const d=modal(host,"清理历史母版 · "+project);
-    d.style.width="min(600px,94vw)";
-    const msg=el("p","正在核对版本引用…");d.append(msg);
-    const request=extra=>json("/tela-director/prune",{
+    const manifest=read(),project=manifest.project;
+    const d=modal(host,"清理画面缓存 · "+project);
+    d.style.width="min(540px,94vw)";
+    const msg=el("p","正在核对画面缓存…");d.append(msg);
+    const request=extra=>json("/tela-director/frame-cache",{
         method:"POST",headers:{"Content-Type":"application/json","X-Director":"cleanup"},
         body:JSON.stringify({manifest,...extra})
     });
     try{
         const rows=await request({});
-        if(!rows.length){msg.textContent="没有可清理的历史母版。";return;}
-        msg.textContent="每镜保留最近两份完整母版，保护当前锁版、指定来源、父版本、外部导入和已拼接成片引用。无法识别其他未载入清单的锁版。";
-        const list=el("div"),summary=el("p"),choices=new Map();
-        list.style.cssText="max-height:38vh;overflow:auto";
-        d.append(list,summary);
-        const apply=button(d,"清理所选母版",async()=>{
-            const selected=[...choices.keys()];
-            if(!selected.length||prompt("仅保留 MP4 预览和记录，所选版本将不能无损拼接或续拍。此操作不可撤销。输入项目 ID 确认："+project)!==project)return;
-            apply.disabled=true;
+        if(!rows.length){
+            msg.textContent="没有可清理的画面缓存。已清理版本、导入视频及缺少完整 AV 的版本会自动跳过。";
+            return;
+        }
+        msg.textContent="仅清理 frames.npy。保留 AV、音频、视频和版本记录。";
+        const select=el("select"),summary=el("p"),details=el("details"),list=el("div");
+        select.setAttribute("aria-label","清理范围");
+        select.add(new Option("仅未采用版本（保留最新及采用链上的版本）","unused"));
+        select.add(new Option("整集可恢复版本（含锁版及成片引用）","all"));
+        list.style.cssText="max-height:28vh;overflow:auto";
+        details.append(el("summary","查看所选版本"),list);
+        const mode=el("select"),note=el("p");
+        mode.setAttribute("aria-label","删除方式");
+        mode.add(new Option("验证后删除（默认）","verify"));
+        mode.add(new Option("直接删除（跳过试恢复）","direct"));
+        mode.style.marginTop="8px";
+        d.append(select,mode,note,summary,details);
+        const chosen=()=>rows.filter(row=>select.value==="all"||!row.used);
+        const confirmBox=el("label"),check=el("input"),scope=el("span"),status=el("p");
+        check.type="checkbox";
+        check.autocomplete="off";
+        confirmBox.style.cssText="display:flex;align-items:center;gap:8px;margin:12px 0;cursor:pointer";
+        check.style.cssText="width:16px;height:16px;flex:none";
+        confirmBox.append(check,scope);
+        status.setAttribute("role","status");
+        d.append(confirmBox,status);
+        const close=d.querySelector("header button"),task={active:false,stopping:false};
+        const cancel=button(d,"取消",async()=>{
+            if(!task.active){d.close();return;}
+            if(task.stopping)return;
+            task.stopping=cancel.disabled=true;
+            status.textContent="正在取消清理…";
+            if(!task.ticket)return;
+            try{
+                const result=await request({cancel:task.ticket});
+                if(!task.active)return;
+                status.textContent=result.cancelled
+                    ?"已阻止后续删除，已删除 "+result.removed+" 份。等待当前步骤结束…"
+                    :"任务已结束或已过期，正在核对结果…";
+            }catch(e){
+                if(!task.active)return;
+                task.stopping=cancel.disabled=false;
+                status.textContent="取消请求失败，请重试。"+String(e);
+            }
+        });
+        const stop=e=>{
+            if(!task.active)return;
+            e.preventDefault();
+            e.stopPropagation();
+            cancel.click();
+        };
+        d.addEventListener("cancel",stop);
+        d.addEventListener("keydown",e=>{if(e.key==="Escape")stop(e);},true);
+        const apply=button(d,"验证并清理",async()=>{
+            const selected=chosen().map(row=>row.key);
+            if(!selected.length||apply.disabled||!check.checked)return;
+            task.active=true;
+            close.hidden=true;
+            cancel.textContent="取消清理";
+            apply.disabled=select.disabled=mode.disabled=check.disabled=true;
+            confirmBox.style.display="none";
+            apply.hidden=true;
+            status.textContent="正在核对项目和清理范围…";
             try{
                 if(!d.isConnected||JSON.stringify(manifest)!==JSON.stringify(read()))throw Error("清单已改变，请重新预览。");
-                await request({selected,confirm:project});
-                d.close();await refresh();
-            }catch(e){alert(String(e));d.close();await refresh();}
+                const job=await request({selected,confirm:project,mode:mode.value});
+                if(task.stopping){
+                    status.textContent="已取消，未提交清理任务。";
+                }else{
+                    if(job.mode!==mode.value)throw Error("请重启 ComfyUI 后端并刷新页面，加载新版清理功能。");
+                    task.ticket=job.ticket;
+                    status.textContent="已排队，可取消清理。";
+                    const result=await runCache(job,status,task);
+                    status.textContent=result?.startsWith("已取消")?result:
+                        "已清理 "+selected.length+" 份画面缓存，原始 AV 和视频已保留。";
+                }
+            }catch(e){
+                status.textContent="清理任务提示："+String(e)+"。请检查队列后重新打开清理窗口。";
+            }
+            task.active=false;cancel.hidden=true;close.hidden=false;
+            // Refresh rebuilds the desk and removes this dialog. Keep the result visible.
+            const reload=()=>Promise.resolve().then(refresh).catch(console.error);
+            if(d.open&&d.isConnected)d.addEventListener("close",reload,{once:true});
+            else reload();
         });
-        function update(){
-            apply.disabled=!choices.size;
-            const bytes=[...choices.values()].reduce((a,b)=>a+b,0);
-            summary.textContent="已选 "+choices.size+" 版 · 预计释放 "+(bytes/2**30).toFixed(2)+" GiB";
-        }
-        for(const row of rows){
-            const label=el("label"),check=el("input");check.type="checkbox";
-            label.style.display="block";label.append(check,document.createTextNode(" "+row.label+" · "+(row.size/2**20).toFixed(1)+" MiB"));
-            check.onchange=()=>{if(check.checked)choices.set(row.key,row.size);else choices.delete(row.key);update();};
-            list.append(label);
-        }
-        update();
+        cancel.style.marginRight="10px";
+        check.onchange=()=>{apply.disabled=!check.checked||!chosen().length;};
+        mode.onchange=select.onchange=()=>{
+            const direct=mode.value==="direct";
+            note.textContent=direct?"跳过 VAE 试恢复，仅记录校验值。若模型或环境不兼容，日后可能无法还原。":"用原视频 VAE 逐镜试恢复，全部一致后才删除。需要显卡，耗时较长。";
+            note.style.color=direct?"#ffc67d":"";
+            apply.textContent=direct?"直接删除":"验证并清理";
+            const items=chosen(),size=items.reduce((n,row)=>n+row.size,0);
+            check.checked=false;
+            apply.disabled=true;
+            confirmBox.style.display=items.length?"flex":"none";
+            apply.hidden=!items.length;
+            scope.textContent=select.value==="all"?"确认清理整集 "+items.length+" 份画面缓存（含锁版）":"确认清理 "+items.length+" 份未采用的画面缓存";
+            summary.textContent=items.length?"已选 "+items.length+" 版 · 预计释放 "+(size/2**30).toFixed(2)+" GiB":"暂无未采用版本，可切换到整集清理。";
+            list.replaceChildren(...items.map(row=>el("div",row.label+" · "+(row.size/2**20).toFixed(1)+" MiB")));
+            details.hidden=!items.length;
+        };
+        select.onchange();
     }catch(e){msg.textContent=String(e);}
 }

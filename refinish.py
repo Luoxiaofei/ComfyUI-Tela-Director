@@ -19,7 +19,7 @@ from .plan import check_join, identifier, integer
 from .segment import ENGINE
 
 
-def decode(source, meta):
+def decode(source, meta, vaes=None):
     name = meta["models"]["video_vae"].replace("\\", "/")
     candidates = folder_paths.get_filename_list("vae")
     vae_name = next((v for v in candidates if v.replace("\\", "/") == name), None)
@@ -29,7 +29,12 @@ def decode(source, meta):
         if (f.metadata() or {}).get("engine") != ENGINE or not {"video", "audio", "pcm"} <= set(f.keys()):
             raise ValueError("原始 AV 不完整或引擎不兼容。")
         video = f.get_tensor("video")
-    vae = nodes.VAELoader().load_vae(vae_name)[0]
+    if vaes is None:
+        vaes = {}
+    if vae_name not in vaes:
+        vaes.clear()
+        vaes[vae_name] = nodes.VAELoader().load_vae(vae_name)[0]
+    vae = vaes[vae_name]
     return nodes.VAEDecode().decode(vae, {"samples":video})[0].detach().cpu()
 
 
@@ -55,6 +60,8 @@ def refinish(root, shot, version, options, report):
     n, h, w = (meta[k] for k in ("frames", "height", "width"))
     if np.load(source / "audio.npy", mmap_mode="r").shape != (1, 2, n*media.PER_FRAME):
         raise ValueError("原版本音频长度异常。")
+    from .maintenance import ensure
+    ensure(parent)
     old, _ = media.tail(parent)
     if tuple(old.shape[1:]) != (h,w,3):
         raise ValueError("原来源与本镜尺寸不一致。")

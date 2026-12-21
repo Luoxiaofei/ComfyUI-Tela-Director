@@ -21,6 +21,8 @@ from . import media, review
 from .segment import ENGINE, render, runtime_key, runtime_options, sampler
 from .plan import ACTIONS, FULL, SINGLE, ASSEMBLE, CHECK, PENDING, PICK_RENDER, PICK_EDIT, edit_shots, assets, geometry, identifier, input_path, parse, render_order
 
+from . import maintenance
+
 LOG=logging.getLogger(__name__)
 CATEGORY="Tela/导演台"
 WEB_DIRECTORY="./web"
@@ -48,7 +50,7 @@ def catalog(root):
 
 
 def complete(path):
-    return all((path/f).is_file() for f in ("frames.npy","audio.npy"))
+    return (path/"audio.npy").is_file() and ((path/"frames.npy").is_file() or maintenance.archived(path))
 
 
 def latest_generated(versions):
@@ -89,6 +91,8 @@ def validate(spec,action,root,settings):
         expected={"frames.npy":(n,meta["height"],meta["width"],3),"audio.npy":(1,2,n*media.PER_FRAME)}
         for f,shape in expected.items():
             try:
+                if f=="frames.npy" and not (path/f).exists() and maintenance.archived(path):
+                    continue
                 mapped=np.load(path/f,mmap_mode="r",allow_pickle=False)
                 if mapped.shape!=shape or mapped.dtype!=("uint8" if f=="frames.npy" else "float32"):
                     raise ValueError("尺寸或格式异常")
@@ -164,9 +168,7 @@ def quick_plan(spec, action, settings, db, order):
             pics,voices=assets(spec,shot)
             key=signature(shot,pics,voices,settings,parent)
             previous=db.get(sid,{}).get(latest_generated(db.get(sid,{})))
-            if action==PENDING and previous and info(previous).get("signature")==key and all(
-                (previous/f).is_file() for f in ("frames.npy","audio.npy","shot.mp4")
-            ):
+            if action==PENDING and previous and info(previous).get("signature")==key and complete(previous) and (previous/"shot.mp4").is_file():
                 path=previous
                 operation="复用"
             else:
@@ -312,7 +314,7 @@ class Director:
             key=signature(s,pics,voices,settings,parent)
             if action==FULL:
                 previous=next((p for _,p in sorted(db.get(i,{}).items(),reverse=True) if info(p).get("signature")==key
-                               and all((p/f).exists() for f in ("frames.npy","audio.npy","shot.mp4"))),None)
+                               and complete(p) and (p/"shot.mp4").is_file()),None)
                 if previous:
                     chosen[i]=previous;lines.append(f"{i} · 复用 {previous.name}");progress.update(1);continue
             base=root/"shots"/i;base.mkdir(parents=True,exist_ok=True)
@@ -321,6 +323,7 @@ class Director:
             LOG.info("[Tela Director] %s %s → %s",plan["project"],i,dest)
             with tempfile.TemporaryDirectory(dir=base) as tmp:
                 stage=Path(tmp)/"take";stage.mkdir()
+                maintenance.ensure(parent)
                 report_stage("生成镜头",i,step,len(order))
                 opts=effective(s,settings)
                 started=time.monotonic()
@@ -344,6 +347,7 @@ class Director:
             status["lines"]=lines.copy()
             selected=[chosen.get(s["id"]) or existing(db,s["id"],s.get("take",0)) for s in edit_shots(plan,action)]
             seams={};timeline=[];cursor=0
+            maintenance.ensure_many(selected)
             for k,p in enumerate(selected):
                 m=info(p);parent=m.get("parent")
                 if parent and k:
@@ -416,14 +420,15 @@ from . import shot_hd
 NODE_CLASS_MAPPINGS["TelaDirectorShotHD"]=shot_hd.ShotHD
 from .refinish import Refinish
 NODE_CLASS_MAPPINGS["TelaDirectorRefinish"]=Refinish
+NODE_CLASS_MAPPINGS["TelaDirectorFrameCache"]=maintenance.FrameCache
 
 from aiohttp import web
 from server import PromptServer
 
 if getattr(PromptServer,"instance",None) is not None:
-    @PromptServer.instance.routes.post("/tela-director/prune")
+    @PromptServer.instance.routes.post("/tela-director/frame-cache")
     async def director_prune(request):
-        from .maintenance import clean, plan_cleanup
+        from .maintenance import ticket, plan_cleanup
         from urllib.parse import urlsplit
         origin=urlsplit(request.headers.get("Origin",""))
         if (request.remote not in ("127.0.0.1","::1") or origin.hostname not in ("127.0.0.1","localhost","::1")
@@ -432,6 +437,8 @@ if getattr(PromptServer,"instance",None) is not None:
             raise web.HTTPForbidden(text="清理仅支持本机 localhost 或 127.0.0.1 页面。")
         data=await request.json()
         def work():
+            if "cancel" in data:
+                return maintenance.cancel_cleanup(data["cancel"])
             spec=parse(json.dumps(data["manifest"]))
             root=project_dir(spec["project"])
             if root.resolve()!=Path(folder_paths.get_output_directory()).resolve()/"Tela_Director"/spec["project"]:
@@ -442,8 +449,13 @@ if getattr(PromptServer,"instance",None) is not None:
                 if "selected" in data:
                     if data.get("confirm")!=spec["project"] or any(PromptServer.instance.prompt_queue.get_current_queue_volatile()):
                         raise ValueError("请核对项目并等待队列空闲。")
-                    clean(root,spec,data["selected"])
-                    return []
+                    selected=data["selected"]
+                    if not isinstance(selected,list) or not selected or not set(selected)<=plan_cleanup(root,spec).keys():
+                        raise ValueError("请重新选择画面缓存。")
+                    mode=data.get("mode","verify")
+                    if mode not in ("verify","direct"):
+                        raise ValueError("未知的清理方式。")
+                    return dict(ticket(spec,selected,mode),mode=mode)
                 return [row for row,_ in plan_cleanup(root,spec).values()]
             finally:
                 project_lock.release()
@@ -542,7 +554,14 @@ if getattr(PromptServer,"instance",None) is not None:
             db=catalog(project_dir(q["project"]))
             left=existing(db,identifier(q["left"]),int(q["lv"]))
             right=existing(db,identifier(q["right"]),int(q["rv"]))
-            data=await asyncio.to_thread(review.seam_movie,left,right)
+            def preview():
+                with project_lock:
+                    if any(not (p/"frames.npy").is_file() for p in (left,right)):
+                        return maintenance.ticket([left,right])
+                    return review.seam_movie(left,right)
+            data=await asyncio.to_thread(preview)
+            if isinstance(data,dict):
+                return web.json_response(data,status=202,headers={"Cache-Control":"no-store"})
             return web.Response(body=data,content_type="video/mp4")
         except (KeyError,ValueError,OSError,RuntimeError) as exc:
             raise web.HTTPBadRequest(text=str(exc))

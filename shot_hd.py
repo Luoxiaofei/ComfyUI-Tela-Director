@@ -94,9 +94,10 @@ class ShotHD:
         return float("nan")
 
     def run(self, request):
-        from . import project_lock, report_stage
+        from . import project_lock, report_stage, maintenance
         with project_lock:
             rows = resolve(json.loads(request), pinned=True)
+            maintenance.ensure_many(path for row,path,_ in rows if row["operation"] == "放大")
             enhance = None
             saved = 0
             for i,(row,path,meta) in enumerate(rows):
