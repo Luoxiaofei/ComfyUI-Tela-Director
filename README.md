@@ -2,7 +2,7 @@
 
 在 ComfyUI 里用一条分镜时间轴制作有声短片。每个镜头可以单独生成、续拍、重拍和选版，满意后再拼成整集。生成与续拍使用原版 **ComfyUI-Mie-Tela Segment Sampler**，无需 Fox22，也无需修改上游插件。
 
-[安装](#安装) · [跑通晨港示例](#跑通晨港示例) · [制作自己的短片](#制作自己的短片) · [重拍与选版](#重拍与选版) · [常见问题](#常见问题) · [完整中文手册](V4导演台使用手册.md)
+[安装](#安装) · [跑通晨港示例](#跑通晨港示例) · [制作自己的短片](#制作自己的短片) · [重拍与选版](#重拍与选版) · [重新处理接缝](#重新处理接缝) · [高清放大与模型下载](#relayvsr-高清放大) · [清理历史母版](#清理历史母版) · [常见问题](#常见问题) · [完整中文手册](V4导演台使用手册.md)
 
 ![晨港导演台，时间轴下方是当前镜的拍法、素材和提示词](docs/images/desk.png)
 
@@ -126,6 +126,8 @@ git clone https://github.com/Luoxiaofei/ComfyUI-Tela-Director.git
 
 ## 续拍与交付
 
+> 以下新增截图使用《晨港》示例、模拟版本记录和测试色条展示操作位置。耗时和清理容量仅供示意。
+
 - **本镜接缝**。选中续拍镜头，展开「选版、接缝与外部 MP4 续拍」，点击「本镜接缝」。调色、光流、过渡帧数默认继承 #3。保存后在下次生成该镜时生效。若时间轴接缝显示 ⚠，请确认前镜采用版本。已生成的后镜不会自动改变。
 - **中途失败**。查看报错中的已完成镜头和版本。修复问题后重新运行「整集生成并拼接」，可复用参数相符、母版完整的版本。「只重做当前镜」与「生成勾选镜头」仍会重拍。新版本在成片库显示生成耗时，包含保存预览所用时间。
 - **外部视频**。导入 MP4 需要 PATH 中的 FFmpeg 和 ffprobe。没有音轨时补等长静音。接缝文件缺失或损坏时保留原音频直接拼接。
@@ -140,31 +142,86 @@ git clone https://github.com/Luoxiaofei/ComfyUI-Tela-Director.git
 
 此功能需要完整的续拍 AV、原视频 VAE 和对应的父镜头母版。没有原始 AV 的旧镜头仍可保存下次生成设置。手写清单可用 `"overrides":{"color_match":"fade"}`，原来的 true 和 false 分别表示全段匹配和关闭。
 
-### 可选的 RelayVSR 2× 高清导出
+![续拍镜头的接缝设置与重新处理入口](docs/images/join-settings.png)
 
-使用带有 RelayVSRConditioning 和 VSRDecode 的 ComfyUI，另行准备以下两个模型。
+## RelayVSR 高清放大
+
+想把镜头交给剪辑软件时，选**单镜**或**勾选镜头分别放大**。想直接拿到一条完整视频时，选**高清拼接**。三种方式都按需执行，直接读取已有画面母版，使用原音频，保留 24 fps。宽高各放大两倍，例如 1024×576 → 2048×1152。不会重新采样 H3，也不会改变锁版或续拍来源。
+
+### 下载两个 2× 模型
+
+普通生成、续拍和原尺寸拼接可以跳过本节。高清放大需要支持 [RelayVSR 原生节点](https://github.com/Comfy-Org/ComfyUI/pull/17511) 的 ComfyUI。请从 [Comfy-Org / RelayVSR 模型仓库](https://huggingface.co/Comfy-Org/RelayVSR) 下载下表两个文件，保留文件名。无需另装 RelayVSR 桌面程序。
+
+| 模型与直链 | 大小 | 放进这个目录 |
+| --- | ---: | --- |
+| [下载 2× 主模型 · INT8](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors?download=true) | 约 5.16 GB | `ComfyUI/models/diffusion_models/RelayVSR/` |
+| [下载 2× Flash VAE · FP32](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/vae/relayvsr_flash_vae_x2_fp32.safetensors?download=true) | 约 128 MB | `ComfyUI/models/vae/RelayVSR/` |
+
+目录不存在时手动创建。请核对文件名中的 **x2**，4× 权重不能替换这两个文件。
 
 ```text
-models/diffusion_models/RelayVSR/relayvsr_x2_lightx2v_int8_convrot.safetensors
-models/vae/RelayVSR/relayvsr_flash_vae_x2_fp32.safetensors
+ComfyUI/
+└── models/
+    ├── diffusion_models/
+    │   └── RelayVSR/
+    │       └── relayvsr_x2_lightx2v_int8_convrot.safetensors
+    └── vae/
+        └── RelayVSR/
+            └── relayvsr_flash_vae_x2_fp32.safetensors
 ```
 
-如果已有独立模型目录，可在插件根目录创建本地文件 `relayvsr.local.json`，例如 `{"models":"/data/ComfyUI/models"}`，保持上述相对目录结构。
+<details>
+<summary>已有共享模型库？直接复用，不用复制文件</summary>
 
-先确认每镜采用版本，在 #1 选择「拼接成片 ▾ → 高清拼接 · RelayVSR 2×」并确认提交。也可以在 #3 选择「高清拼接已有版本（RelayVSR 2×）」后从顶部运行。该动作按时间轴读取已有画面母版，逐镜分段增强，沿用原音频拼接规则并保存新成片。1024×576 将输出 2048×1152。需要同时保留两种尺寸时另运行普通拼接。未安装超分模型仍可正常生成和普通拼接。
+在 `ComfyUI/custom_nodes/ComfyUI-Tela-Director/` 下新建 `relayvsr.local.json`。将 `models` 改为同时包含 `diffusion_models` 和 `vae` 的目录，保留上图中的两个 `RelayVSR` 子目录。Windows 路径可使用正斜杠。
 
-### 单镜与勾选镜头分别放大
+```json
+{
+  "models": "D:/AI/RelayVSR/ComfyUI/models"
+}
+```
 
-- **单镜**　在「成片库」选中具体镜头和版本，点「高清放大 2×」，核对后确认提交。可以放大未采用的历史版本，无需先换版。
-- **多镜**　在「勾选镜头」选好范围，点「拼接成片 ▾ → 勾选镜头分别放大 2×」。确认页列出采用版本、输出尺寸和跳过项。每镜分别导出，按确认时的版本执行。
-- **查看结果**　在成片库选择带「已有高清 2×」标记的版本，点「播放高清 2×」。文件保存在对应的 `shots/<镜号>/vXXXX/shot_2x.mp4`，原始 `shot.mp4`、母版、锁版和续拍关系保持不变。
-- **重复执行**　需要 FFmpeg、ffprobe 和上文的 RelayVSR 2× 模型。同版本已有高清文件会校验尺寸、帧率、帧数和音轨时长，通过即跳过。异常文件不会被覆盖。中途失败后可重新提交相同范围，已完成的版本会跳过。整集高清拼接仍直接使用画面母版。
+Linux 可填写 `/data/ComfyUI/models`。此配置仅用于本机，已加入 Git 忽略列表。
 
-### 清理历史母版
+</details>
+
+**首次检查**　在启动 ComfyUI 的终端分别运行 `ffmpeg -version` 和 `ffprobe -version`。放好模型后重启 ComfyUI 并刷新页面。导演台会按文件名自动加载超分模型，#3 的 `checkpoint` 和 `video_vae` 继续选用 H3 模型。建议先试一条短镜头。
+
+### 单镜放大
+
+1. 在 #1 时间轴打开「成片库」，从左侧选中具体镜头和版本，例如 S02 v0001。只要母版完整，未采用的历史版本也可以单独放大。
+2. 点击筛选框旁的「高清放大 2×」，核对镜号、版本和目标尺寸后点「确认提交」。
+3. 完成后重新打开成片库，选择标有「已有高清 2×」的版本，点「播放高清 2×」或「返回原尺寸」切换查看。
+
+![成片库选中 S02，左上角可做高清放大，S01 已有高清版](docs/images/shot-hd.png)
+
+### 勾选多镜或拼成整集
+
+![时间轴的镜头勾选、收起按钮和拼接成片菜单](docs/images/output-menu.png)
+
+| 需要的结果 | 在 #1 上操作 | 输出 |
+| --- | --- | --- |
+| 多个独立高清文件 | 「勾选镜头」选好范围 →「完成」→「拼接成片 ▾」→「勾选镜头分别放大 2×」 | 每个选中版本各一份 `shot_2x.mp4` |
+| 一条高清整集 | 「拼接成片 ▾」→「高清拼接 · RelayVSR 2×」 | 新成片目录下的 `episode.mp4` |
+| 一条原尺寸整集 | 「拼接成片 ▾」→「原尺寸拼接」 | 新成片目录下的 `episode.mp4` |
+
+**勾选技巧**　整张卡片都可以点击，绿色对勾表示已选。「当前」表示正在编辑的镜头。先点第一镜，按住 Shift 点最后一镜可连续选择，也可以反选、全选或清空。点「完成」「收起勾选」或按 Esc 收起，已选范围会保留。
+
+**注意范围**　菜单中前两项都拼整集，只有「勾选镜头分别放大 2×」按勾选范围逐镜导出。整集高清拼接也可通过 #3 的「高清拼接已有版本（RelayVSR 2×）」执行。它从母版重新处理，单镜高清文件不会代替整集的输入。
+
+![批量确认页显示 S01 已有高清会跳过，仅需放大 S02](docs/images/batch-hd.png)
+
+图中选了两镜，右上角显示「1 镜」，因为 S01 已有合格的高清文件，实际只处理 S02。重复执行时会检查同一版本的分辨率、帧率、帧数和音轨时长。中途失败可重新提交原范围，已完成的会跳过。若文件异常，请先备份并移走该版本的 `shot_2x.mp4` 再重试，导演台不会覆盖异常文件。
+
+默认单镜路径为 `ComfyUI/output/Tela_Director/<project>/shots/<镜号>/vXXXX/shot_2x.mp4`。同目录的 `shot.mp4` 保留原尺寸。完整目录说明见[保存、迁移与更新](#保存迁移与更新)。
+
+## 清理历史母版
 
 在本机通过 localhost 或 127.0.0.1 打开 ComfyUI，队列空闲时打开「故事管理 → 清理历史母版」。默认不勾选。核对列表和预计释放容量，勾选要清理的版本，输入项目 ID 确认。
 
 保护范围包括每镜最近两个完整版本、当前清单锁版及指定来源、父版本、外部导入和已保存成片引用。**其他未载入清单中的锁版无法自动识别，请先备份。** 清理会永久移除所选版本的 frames.npy、audio.npy 和 av.safetensors。MP4 和记录仍在成片库中，仅可预览。
+
+![清理前核对历史版本和预计释放容量](docs/images/cleanup.png)
 
 ## 保存、迁移与更新
 
@@ -190,6 +247,8 @@ ComfyUI/output/Tela_Director/<project>/
 | 导入 JSON 后界面对不上 | 核对导入入口。工作流拖到画布，故事清单在 #1 导入。检查素材相对路径和原项目目录是否齐全 |
 | 检查通过，生成时却找不到 FFmpeg | 检查清单阶段不调用 FFmpeg。确认启动 ComfyUI 的进程能找到 `ffmpeg`，修改 PATH 后重新启动 |
 | 续拍提示来源不可用 | 确认来源版本已经生成或导入，帧数至少 22，分辨率与 #3 一致，且没有循环引用 |
+| 清理历史母版提示 405 | 确认前后端来自同一版导演台。更新后重启 ComfyUI 服务，再强制刷新浏览器。若仍报错，请直接通过本机地址访问并检查代理是否限制请求方法 |
+| 高清放大找不到节点或模型 | 缺少 RelayVSRConditioning 或 VSRDecode 时更新 ComfyUI 并重启。找不到权重时按[模型目录示例](#relayvsr-高清放大)核对文件名、大小写和共享模型路径 |
 | 显存不足 | 先用较小的统一画幅试拍一镜。修改尺寸后，从该尺寸的来源镜重新开始续拍 |
 
 当前使用 Pika 六步、Spark，每次采样后释放模型。8 GiB 及以下显卡默认预算为普通镜头 4800 MB、续拍 3500 MB，较大显卡使用官方自动预算。实际占用随画幅和参考条件变化。
