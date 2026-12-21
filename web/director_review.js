@@ -10,7 +10,7 @@ function button(box,text,fn){
 function movie(project,id,v){return mediaUrl("output",["Tela_Director",project,"shots",id,fmt(v),"shot.mp4"].join("/"));}
 async function json(path,options){
     const r=await api.fetchApi(path,options);
-    if(!r.ok)throw Error(r.status===404?"请重启 ComfyUI 以加载导演台新版接口。":await r.text());
+    if(!r.ok)throw Error([404,405].includes(r.status)?"当前服务未提供该接口。请在 Comfy Desktop 重启 ComfyUI 后端，再按 Ctrl + F5 刷新。若仍报错，请检查插件加载日志和代理设置。":await r.text());
     return r.json();
 }
 export function reviewIndex(project){
