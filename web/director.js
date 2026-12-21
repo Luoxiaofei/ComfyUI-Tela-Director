@@ -1,7 +1,7 @@
 import {openFilms} from "./director_films.js";
 import {quickActions} from "./director_quick.js";
 import { nextShotDialog } from "./director_next.js";
-import { reviewPanel, reviewIndex, timelineJoins } from "./director_review.js";
+import { cleanupDialog, reviewPanel, reviewIndex, timelineJoins } from "./director_review.js";
 import { colorEditor, paintPrompt, deskTheme } from "./director_appearance.js";
 import { cardPanel } from "./director_cards.js";
 import { initialize, compile, editSlots, restoreShared, assignRole } from "./director_slots.js";
@@ -302,6 +302,7 @@ function mount(node){
             header.className="story-head";
             const commands=el("details");commands.className="story-commands";
             commands.append(el("summary","故事管理"));
+            button(header,"清理历史母版…",()=>cleanupDialog(article,()=>JSON.parse(raw.value),refresh));
             const menu=el("div");menu.append(...header.querySelectorAll("button"));commands.append(menu);header.append(commands);
             commands.addEventListener("focusout",e=>{if(!commands.contains(e.relatedTarget))commands.open=false;});
             commands.onkeydown=e=>{if(e.key==="Escape"){commands.open=false;commands.querySelector("summary").focus();}};

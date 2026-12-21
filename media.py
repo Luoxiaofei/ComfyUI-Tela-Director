@@ -1,5 +1,6 @@
 """Read and write lossless shot masters; encode the selected edit once."""
 import os
+import logging
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,7 +45,25 @@ def write_frames(path, frames):
     del arr
 
 
-def export_mp4(takes, output, seams=None):
+def blend_audio(stereo, path, warnings=None):
+    try:
+        seam = np.load(path, mmap_mode="r", allow_pickle=False)
+        if (seam.ndim != 3 or seam.shape[:2] != (1,2) or
+                not 0 < seam.shape[-1] <= min(len(stereo), RATE) or
+                seam.dtype.kind != "f" or not np.isfinite(seam).all()):
+            raise ValueError("invalid audio seam")
+    except (OSError, EOFError, ValueError, AttributeError) as exc:
+        msg = f"{path.parent.parent.name}/{path.parent.name} 接缝缺失或异常，使用原音频直接拼接。"
+        logging.warning("%s %s", msg, exc)
+        if warnings is not None:
+            warnings.append(msg)
+        return stereo
+    out = stereo.copy()
+    out[-seam.shape[-1]:] = seam[0].T
+    return out
+
+
+def export_mp4(takes, output, seams=None, *, upscale=None, warnings=None):
     shapes = [np.load(p/"frames.npy", mmap_mode="r").shape for p in takes]
     h,w = shapes[0][1:3]
     if any(shape[1:] != (h,w,3) for shape in shapes):
@@ -58,12 +77,12 @@ def export_mp4(takes, output, seams=None):
                     raise ValueError(f"镜头音频长度不匹配：{p}")
                 stereo = audio[0].T
                 if seams and i in seams:
-                    seam = np.load(seams[i])
-                    stereo = stereo.copy()
-                    stereo[-seam.shape[-1]:] = seam[0].T
+                    stereo = blend_audio(stereo, seams[i], warnings)
                 for start in range(0,len(stereo),RATE):
                     track.write(np.rint(np.clip(stereo[start:start+RATE],-1,1)*32767).astype("<i2").tobytes())
         movie = Path(tmp)/"movie.mp4"
+        if upscale:
+            w,h = w*2,h*2
         cmd = ["ffmpeg","-hide_banner","-loglevel","error","-f","rawvideo","-pix_fmt","rgb24",
                "-s",f"{w}x{h}","-framerate","24","-i","pipe:0","-f","s16le","-ar",str(RATE),"-ac","2","-i",str(audio_file),"-vf",
                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p","-colorspace","bt709",
@@ -74,9 +93,10 @@ def export_mp4(takes, output, seams=None):
             try:
                 for p in takes:
                     arr = np.load(p/"frames.npy", mmap_mode="r")
-                    for start in range(0,len(arr),4):
+                    batches = upscale(arr) if upscale else (arr[i:i+4] for i in range(0,len(arr),4))
+                    for batch in batches:
                         model_management.throw_exception_if_processing_interrupted()
-                        proc.stdin.write(memoryview(arr[start:start+4]).cast("B"))
+                        proc.stdin.write(memoryview(batch).cast("B"))
                 proc.stdin.close()
                 if proc.wait():
                     raise RuntimeError("FFmpeg 导出失败，请查看 ComfyUI 日志。")

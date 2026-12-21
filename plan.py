@@ -56,6 +56,12 @@ def parse(text):
         if i.casefold() in ids:raise ValueError(f"镜头 ID 重复：{i}")
         ids.add(i.casefold())
         if s.get("mode") not in MODES:raise ValueError(f"{i}：未知入镜方式。")
+        overrides=s.get("overrides",{})
+        if not isinstance(overrides,dict) or overrides.keys()-{"color_match","flow_transition","transition_frames"}:
+            raise ValueError(f"{i}：无效的接缝设置。")
+        for k,v in overrides.items():
+            if not (type(v) is int and 1<=v<=22 if k=="transition_frames" else type(v) is bool):
+                raise ValueError(f"{i}：无效的 {k}。")
         sec=s.get("seconds")
         if type(sec) not in (int,float) or not math.isfinite(sec) or not (0<sec and (sec<=150 or s.get("imported_frames"))):
             raise ValueError(f"{i}：时长须在 0 到 150 秒之间。")

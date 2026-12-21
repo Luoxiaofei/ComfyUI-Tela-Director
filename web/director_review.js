@@ -106,6 +106,12 @@ export function timelineJoins(track,doc,index){
         if(!index[left.id]?.[lv]||!index[right.id]?.[rv])return;
         const join=el("button","⋮");join.type="button";join.className="timeline-join";
         join.title="看接缝 · "+left.id+" → "+right.id;join.setAttribute("aria-label",join.title);
+        const parent=index[right.id][rv].parent;
+        if(parent&&(parent[0]!==left.id||parent[1]!==fmt(lv))){
+            join.textContent="⚠";join.style.color="#ffc276";
+            join.title=right.id+" 实际接 "+parent.join("/")+"，与前镜不符，拼接将硬切。点击预览";
+            join.setAttribute("aria-label",join.title);
+        }
         join.onclick=()=>seam(track.closest("article"),doc.project,left.id,lv,right.id,rv,index);
         cards[i].after(join);
     });
@@ -115,7 +121,27 @@ export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,re
     const box=el("details");box.className="review-panel";box.append(el("summary","选版、接缝与外部 MP4 续拍"));
     editor.querySelector(".shot-recipe").after(box);
     const actions=el("nav"),results=el("div");box.append(actions,results);
-    button(actions,"导入带音轨 MP4 接拍…",()=>{
+    if(shot.mode==="continue")button(actions,shot.overrides?"本镜接缝 · 已自定义":"本镜接缝…",()=>{
+        const d=modal(box,"本镜接缝 · "+shot.id);
+        d.style.width="min(430px,94vw)";
+        const fields={};
+        for(const [key,label] of [["color_match","调色匹配"],["flow_transition","光流过渡"],["transition_frames","过渡帧数"]]){
+            const row=el("p",label+"　"),select=el("select");
+            select.append(new Option("继承 #3",""));
+            if(key==="transition_frames"){
+                for(let n=1;n<=22;n++)select.append(new Option(n+" 帧",String(n)));
+            }else select.append(new Option("开启","true"),new Option("关闭","false"));
+            select.value=String(shot.overrides?.[key]??"");
+            fields[key]=select;row.append(select);d.append(row);
+        }
+        d.append(el("p","下次生成本镜时生效。光流关闭时忽略过渡帧数，锁定版不会自动更新。"));
+        button(d,"保存",()=>{
+            const values={};
+            for(const [key,input] of Object.entries(fields))if(input.value)values[key]=JSON.parse(input.value);
+            d.close();commit((m,s)=>{if(Object.keys(values).length)s.overrides=values;else delete s.overrides;});
+        });
+    });
+    button(actions,"导入 MP4 接拍…",()=>{
         const f=el("input");f.type="file";f.accept="video/mp4,.mp4";
         f.onchange=async()=>{
             const file=f.files[0];if(!file)return;
@@ -179,4 +205,45 @@ export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,re
             results.append(line);
         });
     }).catch(e=>{if(box.isConnected)results.textContent=e.message;});
+}
+
+export async function cleanupDialog(host,read,refresh){
+    const manifest=read(), project=manifest.project;
+    const d=modal(host,"清理历史母版 · "+project);
+    d.style.width="min(600px,94vw)";
+    const msg=el("p","正在核对版本引用…");d.append(msg);
+    const request=extra=>json("/tela-director/prune",{
+        method:"POST",headers:{"Content-Type":"application/json","X-Director":"cleanup"},
+        body:JSON.stringify({manifest,...extra})
+    });
+    try{
+        const rows=await request({});
+        if(!rows.length){msg.textContent="没有可清理的历史母版。";return;}
+        msg.textContent="每镜保留最近两份完整母版，保护当前锁版、指定来源、父版本、外部导入和已拼接成片引用。无法识别其他未载入清单的锁版。";
+        const list=el("div"),summary=el("p"),choices=new Map();
+        list.style.cssText="max-height:38vh;overflow:auto";
+        d.append(list,summary);
+        const apply=button(d,"清理所选母版",async()=>{
+            const selected=[...choices.keys()];
+            if(!selected.length||prompt("仅保留 MP4 预览和记录，所选版本将不能无损拼接或续拍。此操作不可撤销。输入项目 ID 确认："+project)!==project)return;
+            apply.disabled=true;
+            try{
+                if(!d.isConnected||JSON.stringify(manifest)!==JSON.stringify(read()))throw Error("清单已改变，请重新预览。");
+                await request({selected,confirm:project});
+                d.close();await refresh();
+            }catch(e){alert(String(e));d.close();await refresh();}
+        });
+        function update(){
+            apply.disabled=!choices.size;
+            const bytes=[...choices.values()].reduce((a,b)=>a+b,0);
+            summary.textContent="已选 "+choices.size+" 版 · 预计释放 "+(bytes/2**30).toFixed(2)+" GiB";
+        }
+        for(const row of rows){
+            const label=el("label"),check=el("input");check.type="checkbox";
+            label.style.display="block";label.append(check,document.createTextNode(" "+row.label+" · "+(row.size/2**20).toFixed(1)+" MiB"));
+            check.onchange=()=>{if(check.checked)choices.set(row.key,row.size);else choices.delete(row.key);update();};
+            list.append(label);
+        }
+        update();
+    }catch(e){msg.textContent=String(e);}
 }

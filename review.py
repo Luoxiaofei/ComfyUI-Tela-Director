@@ -46,7 +46,18 @@ def import_movie(root, source, label, width, height):
         if frames < media.OVERLAP:
             raise ValueError("导入视频在 24 fps 下至少需要 22 帧。")
         # Preserve the audio offset relative to the container timeline and fill any gaps.
-        ffmpeg(["-copyts", "-start_at_zero", "-i", str(source), "-map", "0:a:0",
+        # A raw audio-only FFmpeg output fails even with optional mapping.
+        import shutil
+        if not shutil.which("ffprobe"):
+            raise ValueError("导入 MP4 需要 ffprobe，请确认 FFmpeg 工具目录已加入 PATH。")
+        probe = subprocess.run(["ffprobe","-v","error","-select_streams","a:0",
+                                "-show_entries","stream=index","-of","csv=p=0",str(source)],
+                               capture_output=True)
+        if probe.returncode:
+            raise ValueError(probe.stderr.decode("utf8","replace")[-800:])
+        has_audio = bool(probe.stdout.strip())
+        if has_audio:
+            ffmpeg(["-copyts", "-start_at_zero", "-i", str(source), "-map", "0:a:0",
                 "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-f", "f32le", str(pcm)])
         rgb = np.memmap(raw, dtype="uint8", mode="r", shape=(frames,height,width,3))
         np.save(stage / "frames.npy", rgb)
@@ -54,12 +65,16 @@ def import_movie(root, source, label, width, height):
         raw.unlink()
         samples = frames * media.PER_FRAME
         audio = np.lib.format.open_memmap(stage / "audio.npy", mode="w+", dtype="float32", shape=(1,2,samples))
-        stereo = np.memmap(pcm, dtype="<f4", mode="r").reshape(-1,2)
-        end = min(samples, len(stereo))
-        audio[0,:,:end] = stereo[:end].T
-        audio[0,:,end:] = 0
-        del stereo, audio
-        pcm.unlink()
+        if has_audio:
+            stereo = np.memmap(pcm, dtype="<f4", mode="r").reshape(-1,2)
+            end = min(samples, len(stereo))
+            audio[0,:,:end] = stereo[:end].T
+            audio[0,:,end:] = 0
+            del stereo
+            pcm.unlink()
+        else:
+            audio[:] = 0
+        del audio
         media.export_mp4([stage], stage / "shot.mp4")
         data = dict(shot=sid, version=1, parent=None, width=width, height=height, frames=frames, imported=label)
         (stage / "take.json").write_text(json.dumps(data, ensure_ascii=False), "utf8")
