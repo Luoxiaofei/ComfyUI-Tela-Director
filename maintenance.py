@@ -33,12 +33,15 @@ def plan_cleanup(root, spec):
         if shot.resolve()!=root.resolve()/"shots"/shot.name:
             raise ValueError("不清理链接目录。")
         versions=[]
+        generated=[]
         for path in shot.glob("v*"):
             if not re.fullmatch(r"v[0-9]+",path.name):
                 continue
             if path.resolve()!=shot.resolve()/path.name:
                 raise ValueError("不清理链接目录。")
             meta=json.loads((path/"take.json").read_text("utf8"))
+            if meta.get("derived_from") and (path/"frames.npy").is_file():
+                keep(shot.name,meta["derived_from"])
             if meta.get("parent") is not None:
                 if not isinstance(meta["parent"],list) or len(meta["parent"])!=2 or not meta["parent"][1]:
                     raise ValueError("父版本记录异常，已停止清理。")
@@ -47,6 +50,8 @@ def plan_cleanup(root, spec):
             if not all((path/f).is_file() for f in FILES[:2]):
                 continue
             versions.append(version)
+            if meta.get("operation")!="refinish":
+                generated.append(version)
             if (meta.get("imported") or not meta.get("signature") or "parent" not in meta
                     or meta.get("shot")!=shot.name or meta.get("version")!=version
                     or not (path/"shot.mp4").is_file() or not (path/"shot.mp4").stat().st_size):
@@ -55,7 +60,7 @@ def plan_cleanup(root, spec):
             if any(f.resolve()!=path.resolve()/f.name for f in files):
                 continue
             candidates.append((shot.name,version,path,files))
-        for v in sorted(versions)[-2:]:
+        for v in sorted(versions)[-2:]+sorted(generated)[-2:]:
             keep(shot.name,v)
     rows={}
     for shot,v,path,files in candidates:

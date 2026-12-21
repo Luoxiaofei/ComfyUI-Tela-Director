@@ -24,7 +24,7 @@ function modal(host,title){
 function pairs(index,id){
     return Object.keys(index[id]||{}).map(Number).sort((a,b)=>b-a);
 }
-function adopted(index,s){return s.take||pairs(index,s.id)[0];}
+function adopted(index,s){return s.take||pairs(index,s.id).find(v=>!index[s.id][v].derived_from);}
 
 function compare(host,doc,s,index,adopt){
     const d=modal(host,s.id+" · 版本对比"), cols=el("div"),controls=el("nav"),diff=el("div");
@@ -65,7 +65,7 @@ function compare(host,doc,s,index,adopt){
     }
     for(let i=0;i<2;i++){
         const col=el("section"),sel=el("select"),v=el("video");col.append(sel,v);cols.append(col);
-        for(const n of versions){const o=el("option",fmt(n));o.value=n;sel.append(o);}
+        for(const n of versions){const o=el("option",fmt(n)+(index[s.id][n].derived_from?" · 接缝版":""));o.value=n;sel.append(o);}
         const chosen=adopted(index,s);sel.value=i?(versions.find(n=>n!==chosen)||chosen):chosen;
         v.preload="metadata";v.playsInline=true;v.muted=!!i;sel.onchange=update;
         selectors.push(sel);players.push(v);
@@ -117,7 +117,7 @@ export function timelineJoins(track,doc,index){
     });
 }
 
-export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,refresh,size}){
+export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,refresh,size,refinish}){
     const box=el("details");box.className="review-panel";box.append(el("summary","选版、接缝与外部 MP4 续拍"));
     editor.querySelector(".shot-recipe").after(box);
     const actions=el("nav"),results=el("div");box.append(actions,results);
@@ -130,16 +130,51 @@ export function reviewPanel(editor,{doc,shot,indexPromise,commit,finishImport,re
             select.append(new Option("继承 #3",""));
             if(key==="transition_frames"){
                 for(let n=1;n<=22;n++)select.append(new Option(n+" 帧",String(n)));
+            }else if(key==="color_match"){
+                select.append(new Option("全段匹配","true"),new Option("渐退匹配 · 1.5 秒",JSON.stringify("fade")),new Option("关闭","false"));
             }else select.append(new Option("开启","true"),new Option("关闭","false"));
             select.value=String(shot.overrides?.[key]??"");
             fields[key]=select;row.append(select);d.append(row);
         }
-        d.append(el("p","下次生成本镜时生效。光流关闭时忽略过渡帧数，锁定版不会自动更新。"));
-        button(d,"保存",()=>{
+        function settings(){
             const values={};
             for(const [key,input] of Object.entries(fields))if(input.value)values[key]=JSON.parse(input.value);
+            return values;
+        }
+        const note=el("p","正在核对原始 AV…"),nav=el("nav");
+        d.append(note,nav);
+        button(nav,"保存设置",()=>{
+            const values=settings();
             d.close();commit((m,s)=>{if(Object.keys(values).length)s.overrides=values;else delete s.overrides;});
+        }).title="用于下次生成本镜，不修改已有版本";
+        let version;
+        const run=button(nav,"重新处理接缝",async()=>{
+            run.disabled=true;
+            try{
+                await refinish(version,settings());
+                d.close();
+            }catch(e){
+                note.textContent=e.message||"提交未确认，请检查队列。";
+                run.disabled=false;
+            }
         });
+        run.disabled=true;
+        indexPromise.then(index=>{
+            version=adopted(index,shot);
+            const meta=index[shot.id]?.[version];
+            if(!meta?.parent||!meta.av){
+                note.textContent="需要有原始 AV 的续拍版本。仍可保存设置供下次生成。";return;
+            }
+            const [parent,tag]=meta.parent;
+            if(!index[parent]?.[Number(tag.slice(1))]){
+                note.textContent="原来源 "+parent+"/"+tag+" 缺少完整母版。";return;
+            }
+            note.textContent=fmt(version)+" · 原接 "+parent+"/"+tag+"。重新处理仅另存接缝版，不改设置，需在版本对比中手动采用。";
+            if(Object.values(index).some(group=>Object.values(group).some(m=>m.parent?.[0]===shot.id&&m.parent[1]===fmt(version)))){
+                note.append(el("small"," 已有后镜引用此版，采用新版后请检查下一处接缝。"));
+            }
+            run.disabled=false;
+        }).catch(e=>{note.textContent=e.message;});
     });
     button(actions,"导入 MP4 接拍…",()=>{
         const f=el("input");f.type="file";f.accept="video/mp4,.mp4";

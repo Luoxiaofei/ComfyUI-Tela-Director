@@ -51,9 +51,15 @@ def complete(path):
     return all((path/f).is_file() for f in ("frames.npy","audio.npy"))
 
 
+def latest_generated(versions):
+    # Refinished versions are opt-in, even when a manifest uses take=0.
+    return next((v for v in sorted(versions,reverse=True)
+                 if info(versions[v]).get("operation")!="refinish"),0)
+
+
 def existing(db,i,v):
     versions=db.get(i,{})
-    path=versions.get(v or max(versions,default=0))
+    path=versions.get(v or latest_generated(versions))
     if not path:raise ValueError(f"{i}：没有可用版本 {v or '最新'}。请先生成该镜或选择其他版本。")
     if not complete(path):raise ValueError(f"{i}/{path.name} 只有预览或缺少母版，请选择完整版本。")
     return path
@@ -157,7 +163,7 @@ def quick_plan(spec, action, settings, db, order):
             parent_ref=[parent.parent.name,parent.name] if parent else None
             pics,voices=assets(spec,shot)
             key=signature(shot,pics,voices,settings,parent)
-            previous=db.get(sid,{}).get(latest)
+            previous=db.get(sid,{}).get(latest_generated(db.get(sid,{})))
             if action==PENDING and previous and info(previous).get("signature")==key and all(
                 (previous/f).is_file() for f in ("frames.npy","audio.npy","shot.mp4")
             ):
@@ -406,6 +412,9 @@ NODE_DISPLAY_NAME_MAPPINGS={"TelaDirectorManifest":"故事与分镜清单","Tela
 NODE_CLASS_MAPPINGS.update(TelaDirectorManifestV2=Manifest, TelaEpisodeDirectorV2=DirectorV2)
 NODE_DISPLAY_NAME_MAPPINGS.update(TelaDirectorManifestV2="分镜导演台 V2", TelaEpisodeDirectorV2="导演台 V2 · 执行与剪辑")
 
+from .refinish import Refinish
+NODE_CLASS_MAPPINGS["TelaDirectorRefinish"]=Refinish
+
 from aiohttp import web
 from server import PromptServer
 
@@ -447,7 +456,11 @@ if getattr(PromptServer,"instance",None) is not None:
             versions=catalog(project_dir(request.query.get("project","")))
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc))
-        return web.json_response({key:sorted((v for v,p in group.items() if complete(p)),reverse=True) for key,group in versions.items()})
+        def selectable(group):
+            current=latest_generated(group)
+            return sorted((v for v,p in group.items() if complete(p)),
+                          key=lambda v:(v==current,v),reverse=True)
+        return web.json_response({key:selectable(group) for key,group in versions.items()})
 
     @PromptServer.instance.routes.post("/tela-director/selection-preview")
     async def director_selection_preview(request):
@@ -473,7 +486,7 @@ if getattr(PromptServer,"instance",None) is not None:
                 return
             items.append(dict(path=(Path("Tela_Director")/project/path.relative_to(root)).as_posix(),
                               label="高清成片 2×" if meta.get("scale")==2 else label,shot=shot,
-                              seconds=meta.get("total_seconds"),preview=bool(shot and not complete(path.parent)),title=(meta.get("shot_plan") or {}).get("title"),
+                              derived=meta.get("derived_from"),seconds=meta.get("total_seconds"),preview=bool(shot and not complete(path.parent)),title=(meta.get("shot_plan") or {}).get("title"),
                               frames=meta.get("frames"),updated=updated,
                               timeline=[row["shot"] for row in meta.get("timeline",[])]))
         for shot,versions in catalog(root).items():
@@ -495,7 +508,8 @@ if getattr(PromptServer,"instance",None) is not None:
                 for version,path in versions.items():
                     if not complete(path):continue
                     meta=info(path)
-                    result[sid][version]={k:meta.get(k) for k in ("frames","parent","imported")}
+                    result[sid][version]={k:meta.get(k) for k in ("frames","parent","imported","derived_from")}
+                    result[sid][version]["av"]=(path/"av.safetensors").is_file()
             return web.json_response(result)
         except (KeyError,ValueError,OSError) as exc:
             raise web.HTTPBadRequest(text=str(exc))

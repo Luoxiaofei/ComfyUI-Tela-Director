@@ -59,12 +59,34 @@ async function snapshot(node,action){
 }
 
 const jobs=new WeakMap();
+const displayJob=new WeakMap();
+
+export async function queueRefinish(node,project,shot,version,overrides){
+    const packet=await app.graphToPrompt();
+    const users=Object.entries(packet.output).filter(([,n])=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
+    if(users.length!==1)throw Error("请连接一个启用的 #3 执行节点。");
+    const [id,runner]=users[0];
+    const {color_match,flow_transition,transition_frames}=runner.inputs;
+    const options={color_match,flow_transition,transition_frames,...overrides};
+    if(![true,false,"fade"].includes(options.color_match)||typeof options.flow_transition!=="boolean"||
+       !Number.isInteger(options.transition_frames))throw Error("请在 #3 设置实际接缝参数，或在本镜指定。");
+    const request=JSON.stringify({project,shot,version,options});
+    // Only enqueue the postprocessor. No model, LoRA or sampler branch.
+    packet.output={[id]:{class_type:"TelaDirectorRefinish",inputs:{request}}};
+    const result=await api.queuePrompt(0,packet);
+    if(!result?.prompt_id)throw Error("未收到任务编号，请先核对队列。");
+    const job={project,label:shot+" · 重新处理接缝",state:"已排队",paint:()=>{},refinish:true};
+    jobs.set(node,job);activeJobs.set(result.prompt_id,job);
+    displayJob.get(node)?.(job);
+}
+
 const activeJobs=new Map();
 for(const type of ["execution_start","execution_success","execution_error","execution_interrupted","tela-director.sampling","tela-director.stage"]){
     api.addEventListener(type,event=>{
         const data=event.detail||{},job=activeJobs.get(data.prompt_id);
         if(!job)return;
         if(type==="tela-director.stage"){
+            if(job.refinish&&data.stage.startsWith("已保存"))job.saved=data.stage;
             job.state=data.stage+(data.shot?" · "+data.shot:"");
             job.stage=data.total>1?" · "+data.done+"/"+data.total+" 项已处理":"";
             job.progress=null;
@@ -74,7 +96,7 @@ for(const type of ["execution_start","execution_success","execution_error","exec
             }
         }else if(type==="execution_start")job.state="正在准备";
         else{
-            job.state=type==="execution_success"?"完成":type==="execution_interrupted"?"已中断":"失败 · "+(data.exception_message||"请查看队列");
+            job.state=type==="execution_success"?(job.saved||"完成"):type==="execution_interrupted"?"已中断":"失败 · "+(data.exception_message||"请查看队列");
             job.progress=null;job.stage="";
             activeJobs.delete(data.prompt_id);
         }
@@ -98,6 +120,7 @@ export function quickActions(panel,toolbar,node,doc){
         };
         job.paint();
     }
+    displayJob.set(node,job=>{if(job.project===doc.project)showJob(job);});
     const previous=jobs.get(node);
     if(previous?.project===doc.project)showJob(previous);
     else reconnect().catch(()=>{});
@@ -109,6 +132,15 @@ export function quickActions(panel,toolbar,node,doc){
         for(const [state,entries] of [["执行中",queue.queue_running],["已排队",queue.queue_pending]]){
             for(const [,id,graph] of entries||[]){
                 const source=graph?.[String(node.id)];
+                const entry=Object.values(graph||{}).find(n=>n.class_type==="TelaDirectorRefinish");
+                if(entry){
+                    const data=JSON.parse(entry.inputs.request);
+                    if(data.project===doc.project){
+                        const job={project:doc.project,label:data.shot+" · 重新处理接缝",state,refinish:true};
+                        jobs.set(node,job);activeJobs.set(id,job);showJob(job);return;
+                    }
+                    continue;
+                }
                 const runner=Object.values(graph||{}).find(n=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
                 if(!runner||!source?.inputs.manifest)continue;
                 let plan;

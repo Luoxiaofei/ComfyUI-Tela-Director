@@ -53,7 +53,8 @@ export async function openFilms(host,project,current){
                 const b=element("button",label),time=new Date(item.updated*1000).toLocaleString();
                 b.type="button";b.setAttribute("aria-pressed","false");
                 if(item.preview)b.append(element("small","仅预览 · 无完整母版"));
-                if(item.seconds!=null)b.append(element("small","生成耗时 "+item.seconds.toFixed(1)+" 秒"));
+                if(item.derived)b.append(element("small","接缝版 · 来自 "+item.derived));
+                if(item.seconds!=null)b.append(element("small",(item.derived?"处理耗时 ":"生成耗时 ")+item.seconds.toFixed(1)+" 秒"));
                 b.append(element("small",time+(item.frames?" · "+(item.frames/24).toFixed(2)+" 秒":"")));
                 b.onclick=()=>{
                     for(const row of list.children)row.setAttribute("aria-pressed",String(row===b));

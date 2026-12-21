@@ -64,7 +64,13 @@ def finish_extension(previous, frames, color_match, flow_transition, transition_
     if color_match:
         shifts = colour_shifts(previous, frames)
         for index, frame in enumerate(output):
-            frame.add_(frame.new_tensor(shifts[min(index, len(shifts) - 1)])).clamp_(0, 1)
+            shift = shifts[min(index, len(shifts) - 1)]
+            if color_match == "fade":
+                # Keep the original match at the seam, then return to raw RGB.
+                if index >= 36:
+                    break
+                shift = shift * ((1 + np.cos(np.pi * index / 36)) / 2)
+            frame.add_(frame.new_tensor(shift)).clamp_(0, 1)
     if flow_transition:
         blend_start(previous[-1], output, min(transition_frames, len(output)))
     return output

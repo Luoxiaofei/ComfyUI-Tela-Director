@@ -1,5 +1,5 @@
 import {openFilms} from "./director_films.js";
-import {quickActions} from "./director_quick.js";
+import {quickActions,queueRefinish} from "./director_quick.js";
 import { nextShotDialog } from "./director_next.js";
 import { cleanupDialog, reviewPanel, reviewIndex, timelineJoins } from "./director_review.js";
 import { colorEditor, paintPrompt, deskTheme } from "./director_appearance.js";
@@ -440,7 +440,7 @@ function mount(node){
                 reviewProject=doc.project;
                 reviewRequest=reviewIndex(doc.project);
             }
-            reviewPanel(editor,{doc,shot:current,indexPromise:reviewRequest,refresh,commit:commitTo(id),finishImport:fn=>{
+            reviewPanel(editor,{doc,shot:current,refinish:(v,opts)=>queueRefinish(node,doc.project,id,v,opts),indexPromise:reviewRequest,refresh,commit:commitTo(id),finishImport:fn=>{
                 const m=read(),target=m.shots.find(s=>s.id===id);
                 if(m.project!==doc.project||!target)throw Error("来源母版已保存至原项目，当前项目或目标镜头已改变。");
                 fn(m,target);write(m);draw();
