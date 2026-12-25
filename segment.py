@@ -226,7 +226,8 @@ def save_master(stage, frames, sound, old, old_audio, settings, continuation_mod
     pcm = media.pcm(sound, len(frames)*media.PER_FRAME)
     if old is not None:
         cut = H * media.PER_FRAME
-        fade = media.RATE // 50
+        fade = (media.RATE * 4 // 25) if continuation_mode == "video_only" else (media.RATE // 50)
+        fade = min(fade, cut, old_audio["waveform"].shape[-1])
         mix = torch.linspace(0, 1, fade)
         seam = old_audio["waveform"][..., -fade:]*(1-mix) + pcm[..., cut-fade:cut]*mix
         np.save(stage/"seam.npy", seam.numpy())

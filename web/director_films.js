@@ -30,64 +30,123 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         const version=Number(item.label.slice(1));
         if(!version)return;
         const modal=element("dialog");modal.className="director-review";
-        const mh=element("header"),mt=element("h2",`局部修脸 FaceFix · ${item.shot} ${item.label}`);
+        modal.style.maxWidth="680px";
+        const mh=element("header"),mt=element("h2",`多人局部修脸 FaceFix · ${item.shot} ${item.label}`);
         const mc=element("button","取消");mc.type="button";mc.onclick=()=>modal.close();
         mh.append(mt,mc);
-        const form=element("div");form.style.cssText="display:grid;gap:10px;padding:12px 0;";
-        const msg=element("small","正在读取检测模型与本镜参考图…");
-        form.append(msg);
-        modal.append(mh,form);article.append(modal);
+        const bodyWrap=element("div");bodyWrap.style.cssText="display:grid;gap:12px;padding:12px 0;";
+        const detRow=element("label");detRow.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+        const detSel=element("select");detSel.style.flex="1";
+        detRow.append(element("span","人脸检测模型"),detSel);
+        const content=element("div");content.style.cssText="display:grid;gap:10px;";
+        bodyWrap.append(detRow,content);
+        modal.append(mh,bodyWrap);article.append(modal);
         modal.onclose=()=>modal.remove();
         modal.showModal();
+        let catalog={yolo_models:[]};
         try{
-            const [catRes,planRes]=await Promise.all([
-                api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"}),
-                api.fetchApi("/tela-director/facefix-plan",{method:"POST",headers:{"Content-Type":"application/json"},
-                    body:JSON.stringify({project,shot:item.shot,version})}),
-            ]);
-            if(!planRes.ok)throw Error(await planRes.text());
-            const catalog=catRes.ok?await catRes.json():{yolo_models:[]};
-            const plan=await planRes.json();
-            form.replaceChildren();
-            const addRow=(labelText,ctrl)=>{
-                const wrap=element("label");wrap.style.cssText="display:grid;gap:4px;";
-                wrap.append(element("span",labelText),ctrl);form.append(wrap);
-            };
-            const denoiseSel=element("select");
-            for(const [v,t] of [["0.3","0.30 · 微修保表情（1步，推荐原画清晰化）"],["0.5","0.50 · 人物参考矫正五官（2步）"],["0.4","0.40 · 中等修脸"],["0.65","0.65 · 强重绘（3步，表情可能微变）"]]){
-                const o=element("option",t);o.value=v;denoiseSel.append(o);
+            const catRes=await api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"});
+            if(catRes.ok)catalog=await catRes.json();
+        }catch{}
+        for(const m of (catalog.yolo_models||[])){
+            detSel.append(Object.assign(element("option",m),{value:m}));
+        }
+        async function loadPlan(selectedModel){
+            content.replaceChildren(element("small","正在检测镜头中的人物并生成编号预览图…"));
+            try{
+                const planRes=await api.fetchApi("/tela-director/facefix-plan",{
+                    method:"POST",
+                    headers:{"Content-Type":"application/json"},
+                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||""}),
+                });
+                if(!planRes.ok)throw Error(await planRes.text());
+                const plan=await planRes.json();
+                if(!detSel.options.length&&plan.detector_model){
+                    detSel.append(Object.assign(element("option",plan.detector_model),{value:plan.detector_model}));
+                }
+                if(plan.detector_model)detSel.value=plan.detector_model;
+                if(!modal.open)return;
+                content.replaceChildren();
+                const faces=plan.faces||[];
+                if(plan.preview_image){
+                    const prevBox=element("div");prevBox.style.cssText="display:grid;gap:4px;justify-items:center;background:rgba(0,0,0,.28);padding:8px;border-radius:6px;";
+                    const img=element("img");img.src=plan.preview_image;img.alt="人脸编号预览";
+                    img.style.cssText="max-height:260px;max-width:100%;object-fit:contain;border-radius:4px;";
+                    prevBox.append(img,element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张持续人脸（按从左到右编号）`));
+                    content.append(prevBox);
+                }
+                if(!faces.length){
+                    content.append(element("p","未检测到可稳定跟踪的人脸。可以尝试切换更强的人脸检测模型（如 face_yolov8m.pt）。"));
+                    return;
+                }
+                const rowsState=[];
+                const listBox=element("div");listBox.style.cssText="display:grid;gap:8px;";
+                const updateBtn=()=>{
+                    const count=rowsState.filter(r=>r.check.checked).length;
+                    go.disabled=count===0;
+                    go.textContent=count?`确认提交修脸（已选 ${count} 人）`:"请至少勾选 1 位人物";
+                };
+                for(const face of faces){
+                    const row=element("div");
+                    row.style.cssText="display:grid;grid-template-columns:auto 1fr 1fr;gap:8px;align-items:center;padding:8px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);";
+                    const head=element("label");head.style.cssText="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;";
+                    const check=element("input");check.type="checkbox";check.checked=true;
+                    const badge=element("strong",`#${face.id} ${face.pos_label}`);
+                    badge.style.color=face.color||"#2ed573";
+                    const metaTxt=element("small",`${face.bw}×${face.bh}px · ${Math.round((face.avg_conf||0)*100)}%`);
+                    metaTxt.style.opacity="0.75";
+                    head.append(check,badge,metaTxt);
+                    const portSel=element("select");portSel.style.minWidth="0";
+                    portSel.append(Object.assign(element("option","不带人物图（自然清晰化）"),{value:""}));
+                    for(const p of (plan.pictures||[])){
+                        portSel.append(Object.assign(element("option",p),{value:p}));
+                    }
+                    const denSel=element("select");denSel.style.minWidth="0";
+                    for(const [v,t] of [
+                        ["0.3","0.30 · 微修保表情（1步）"],
+                        ["0.4","0.40 · 中等修脸"],
+                        ["0.5","0.50 · 人物图矫正五官（2步）"],
+                        ["0.65","0.65 · 强重绘（3步）"],
+                    ]){
+                        denSel.append(Object.assign(element("option",t),{value:v}));
+                    }
+                    portSel.onchange=()=>{
+                        if(portSel.value&&denSel.value==="0.3")denSel.value="0.5";
+                    };
+                    check.onchange=updateBtn;
+                    row.append(head,portSel,denSel);
+                    listBox.append(row);
+                    rowsState.push({face_id:face.id,check,portSel,denSel});
+                }
+                content.append(listBox);
+                content.append(element("small",`目标版本：${item.shot} ${item.label}（${plan.size}，${plan.frames} 帧）。将按勾选顺序逐人局部修脸并贴回原画，保存为新「修脸版」，原音轨、接缝与母版保持不变。`));
+                const foot=element("nav");foot.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
+                const go=element("button","确认提交修脸");go.type="button";
+                go.onclick=async()=>{
+                    const targets=rowsState.filter(r=>r.check.checked).map(r=>({
+                        face_id:r.face_id,
+                        portrait:r.portSel.value,
+                        denoise:Number(r.denSel.value),
+                    }));
+                    if(!targets.length)return;
+                    go.disabled=true;
+                    try{
+                        await facefixShot(item.shot,version,{
+                            targets,
+                            detector_model:detSel.value,
+                            facefix_megapixels:1.25,
+                        });
+                        modal.close();dialog.close();
+                    }catch(err){updateBtn();alert(err.message);}
+                };
+                foot.append(go);content.append(foot);
+                updateBtn();
+            }catch(err){
+                content.replaceChildren(element("p","检测失败："+err.message));
             }
-            addRow("重绘强度（Canvas Denoise）",denoiseSel);
-            const portSel=element("select");
-            portSel.append(Object.assign(element("option","不带人物图（仅自然清晰化）"),{value:""}));
-            for(const p of (plan.pictures||[])){
-                portSel.append(Object.assign(element("option",p),{value:p}));
-            }
-            addRow("引导人物参考图（Portrait FaceFix，可选）",portSel);
-            const detSel=element("select");
-            for(const m of (catalog.yolo_models||[plan.detector_model]).filter(Boolean)){
-                detSel.append(Object.assign(element("option",m),{value:m}));
-            }
-            if(plan.detector_model)detSel.value=plan.detector_model;
-            addRow("人脸检测模型（models/ultralytics/bbox/）",detSel);
-            const hint=element("small",`目标版本：${item.shot} ${item.label}（${plan.size}，${plan.frames} 帧）。修脸后将保存为新「修脸版」，保留原音轨、接缝与母版，不覆盖原版本。`);
-            form.append(hint);
-            const foot=element("nav");foot.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;";
-            const go=element("button","确认提交修脸");go.type="button";
-            go.onclick=async()=>{
-                go.disabled=true;
-                try{
-                    await facefixShot(item.shot,version,{
-                        denoise:Number(denoiseSel.value),
-                        portrait:portSel.value,
-                        detector_model:detSel.value,
-                        facefix_megapixels:1.25,
-                    });
-                    modal.close();dialog.close();
-                }catch(err){go.disabled=false;alert(err.message);}
-            };
-            foot.append(go);form.append(foot);
-        }catch(err){msg.textContent=err.message;}
+        }
+        detSel.onchange=()=>loadPlan(detSel.value);
+        await loadPlan(detSel.value);
     }
     let selectedPath;
     const ready=()=>{status.textContent="";};
