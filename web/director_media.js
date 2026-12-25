@@ -41,7 +41,9 @@ export function timelineMedia(track, doc, versions) {
                 thumb.alt = shot.opening ? "计划首帧" : shot.ending ? "计划尾帧" : "参考图";
             } else thumb.textContent = "暂无画面";
             thumb.onerror = () => thumb.replaceWith(document.createTextNode("预览不可用 "));
-            button.prepend(thumb);
+            const wrap = button.querySelector(".shot-thumb-wrap");
+            if (wrap) wrap.prepend(thumb);
+            else button.prepend(thumb);
         },
         dispose() { observer.disconnect(); }
     };

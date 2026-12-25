@@ -687,7 +687,7 @@ if getattr(PromptServer,"instance",None) is not None:
                 for version,path in versions.items():
                     if not complete(path):continue
                     meta=info(path)
-                    result[sid][version]={k:meta.get(k) for k in ("frames","parent","imported","derived_from")}
+                    result[sid][version]={k:meta.get(k) for k in ("frames","parent","imported","derived_from","operation")}
                     result[sid][version]["av"]=(path/"av.safetensors").is_file()
             return web.json_response(result)
         except (KeyError,ValueError,OSError) as exc:

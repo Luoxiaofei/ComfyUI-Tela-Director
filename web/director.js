@@ -2,7 +2,7 @@ import {openFilms} from "./director_films.js";
 import {quickActions,queueRefinish,queueFaceFix} from "./director_quick.js";
 import { nextShotDialog } from "./director_next.js";
 import { cleanupDialog, reviewPanel, reviewIndex, timelineJoins } from "./director_review.js";
-import { colorEditor, paintPrompt, deskTheme } from "./director_appearance.js";
+import { colorEditor, paintPrompt, deskTheme, showToast } from "./director_appearance.js";
 import { cardPanel } from "./director_cards.js";
 import { initialize, compile, editSlots, restoreShared, assignRole } from "./director_slots.js";
 import { arrangeDesk, draftFrames, batchPicker } from "./director_desk.js";
@@ -95,6 +95,18 @@ function mount(node){
         });
     }
     host.style.cssText="height:100%;width:100%;min-height:440px;pointer-events:auto";
+    shadow.addEventListener("keydown",e=>{
+        if(!e.altKey||e.ctrlKey||e.metaKey||!["ArrowLeft","ArrowRight"].includes(e.key))return;
+        if(article.querySelector("dialog[open]"))return;
+        const m=read();
+        if(!m?.shots?.length)return;
+        const idx=m.shots.findIndex(x=>x.id===m.active);
+        if(idx<0)return;
+        const next=idx+(e.key==="ArrowRight"?1:-1);
+        if(next<0||next>=m.shots.length)return;
+        e.preventDefault();e.stopPropagation();
+        m.active=m.shots[next].id;write(m);draw();
+    });
     const style=el("style");
     style.textContent=`
     *{box-sizing:border-box}article{height:100%;overflow:auto;background:#1c2428;color:#e5ebed;padding:14px;font:14px/1.45 system-ui,sans-serif}
@@ -245,18 +257,42 @@ function mount(node){
             for(const shot of doc.shots){
                 const frames=spans.get(shot.id),start=cursor/24;
                 cursor+=frames||0;
-                const item=button(track,shot.id+" · "+(desk()?(shot.title||modes[shot.mode]):modes[shot.mode])+"\n"+(frames?start.toFixed(2)+"–"+(cursor/24).toFixed(2)+" s":"时长待设置"),()=>{
+                const timeText=frames?start.toFixed(2)+"–"+(cursor/24).toFixed(2)+" s":"时长待设置";
+                const shotTitle=desk()?(shot.title||modes[shot.mode]):modes[shot.mode];
+                const item=button(track,desk()?"":shot.id+" · "+shotTitle+"\n"+timeText,()=>{
                     const m=read();m.active=shot.id;write(m);draw();
                 });
                 item.dataset.shotId=shot.id;
-                item.style.width=Math.max(125,frames/24*32)+"px";
+                item.style.width=Math.max(desk()?142:125,frames/24*34)+"px";
                 item.title=(shot.title||shot.id)+" · 计划 "+frames+" 帧"+(shot.mode==="continue"?" · 接 "+shot.source:"");
+                if(desk()){
+                    const wrap=el("div");wrap.className="shot-thumb-wrap";
+                    const modeLabel=el("span",({cut:"独立",keyframes:"首尾帧",continue:"续拍"})[shot.mode]||shot.mode);
+                    modeLabel.className="shot-mode-badge";
+                    const takeVer=shot.take||versions[shot.id]?.[0];
+                    const verLabel=el("span",takeVer?"v"+String(takeVer).padStart(4,"0"):"待拍");
+                    verLabel.className="shot-ver-badge"+(takeVer?" is-done":"");
+                    wrap.append(modeLabel,verLabel);
+                    const meta=el("div");meta.className="shot-card-meta";
+                    const tEl=el("span",shot.id+" · "+shotTitle);tEl.className="shot-card-title";
+                    const dEl=el("span",timeText);dEl.className="shot-card-time";
+                    meta.append(tEl,dEl);
+                    item.append(wrap,meta);
+                }
                 thumbnails?.add(item,shot);
                 if(picked.has(shot.id))item.classList.add("picked");
                 if(shot===current)item.classList.add("current");
             }
             if(desk()){
                 track.scrollLeft=trackLeft;
+                const activeCard=track.querySelector(".current");
+                if(activeCard){
+                    const left=activeCard.offsetLeft,right=left+activeCard.offsetWidth;
+                    if(left<track.scrollLeft||right>track.scrollLeft+track.clientWidth){
+                        track.scrollLeft=Math.max(0,left-24);
+                        trackLeft=track.scrollLeft;
+                    }
+                }
                 queueMicrotask(()=>reviewRequest?.then(index=>{if(article.contains(panel))timelineJoins(track,doc,index);}).catch(()=>{}));
             }
             return cursor;
@@ -303,6 +339,12 @@ function mount(node){
             if(doc.shots.some((s,i)=>previousPrompts[i]!==s.prompt))write(doc);
         }
         const header=el("header");article.append(header);header.append(el("h2",doc.title||"分镜导演台"));
+        if(desk()){
+            const totalSec=doc.shots.reduce((sum,s)=>sum+(Number(draftFrames(s)||0)/24),0);
+            const stats=el("span",`${doc.project} · ${doc.shots.length} 镜 · 约 ${totalSec.toFixed(1)}s`);
+            stats.className="story-stats";
+            header.append(stats);
+        }
         button(header,"新故事",()=>{
             if(!confirm("用空白故事替换当前编辑内容？可以先导出当前清单。"))return;
             const id="story_"+Date.now();write({schema:1,project:id,title:"新故事",active:"S01",shared:{pictures:[],voices:[]},shots:[fresh("S01")]});versions={};draw();
@@ -337,44 +379,60 @@ function mount(node){
             return fn=>{const m=read();fn(m,id?m.shots.find(s=>s.id===id):null);write(m);draw();};
         }
         const storyField=(k,v)=>{const m=read();m[k]=v;write(m);};
-        field(details,"故事标题",doc.title,v=>{storyField("title",v);header.querySelector("h2").textContent=v;});
-        const [project]=field(details,"项目 ID · 不同故事请用不同 ID",doc.project,v=>storyField("project",v));
+        const metaHost=desk()?el("div"):details;
+        if(desk()){metaHost.className="story-meta-grid";details.append(metaHost);}
+        field(metaHost,"故事标题",doc.title,v=>{storyField("title",v);header.querySelector("h2").textContent=v;});
+        const [project]=field(metaHost,"项目 ID · 不同故事请用不同 ID",doc.project,v=>storyField("project",v));
         project.onchange=()=>{versions={};draw();};
         if(desk()){
             const [commonPrompt]=field(details,"公共提示词 · 按公共卡片编号",doc.shared.prompt||"",v=>{const m=read();m.shared.prompt=v;write(m);},{multi:true,rows:4});
             releaseEditors.push(colorEditor(commonPrompt));
             promptTools(commonPrompt,[["复制公共提示词",()=>commonPrompt.value]]);
             cardPanel(details,{doc,shot:null,commit:commitTo(null)});
-            const rmBox=el("div");rmBox.style.cssText="display:grid;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid rgba(128,128,128,.22);";
-            const rmHead=el("div");rmHead.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+            const rmBox=el("div");rmBox.className="refmod-panel";
+            const rmHead=el("div");rmHead.className="refmod-head";
             rmHead.append(el("strong","共用 RefMod 角色包（models/refmods）"));
-            const rmAdd=button(rmHead,"＋添加 RefMod",async()=>{
+            button(rmHead,"＋添加 RefMod",async()=>{
                 try{
                     const res=await api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"});
                     const files=res.ok?(await res.json()).refmods||[]:[];
-                    if(!files.length){alert("未找到 RefMod 文件。请将 .safetensors 放入 ComfyUI/models/refmods/ 目录。");return;}
-                    const pick=files.length===1?files[0]:prompt("输入要添加的 RefMod 文件名：\n"+files.join("\n"),files[0]);
-                    if(!pick||!pick.trim())return;
-                    const m=read();m.shared??={};m.shared.refmods=[...(m.shared.refmods||[]),{refmod:pick.trim(),strength:1.0,copies:1}];
-                    write(m);draw();
-                }catch(e){alert(e.message);}
+                    if(!files.length){showToast(article,"未找到 RefMod 文件，请将 .safetensors 放入 models/refmods/ 目录。","warn");return;}
+                    const addRefmod=name=>{
+                        const m=read();m.shared??={};m.shared.refmods=[...(m.shared.refmods||[]),{refmod:name,strength:1.0,copies:1}];
+                        write(m);draw();showToast(article,"已添加 RefMod："+name);
+                    };
+                    if(files.length===1){addRefmod(files[0]);return;}
+                    const d=el("dialog");d.className="director-review refmod-picker";
+                    const h=el("header");h.append(el("strong","选择要挂载的 RefMod 角色包"));
+                    button(h,"取消",()=>d.close());
+                    const list=el("div");list.className="refmod-picker-list";
+                    for(const file of files){
+                        const b=button(list,file,()=>{d.close();addRefmod(file);});
+                        b.append(el("small","挂载 →"));
+                    }
+                    d.append(h,list);article.append(d);d.onclose=()=>d.remove();d.showModal();
+                }catch(e){showToast(article,e.message||String(e),"error");}
             });
             rmBox.append(rmHead);
             const curRefmods=doc.shared?.refmods||[];
             if(curRefmods.length){
+                const list=el("div");list.className="refmod-list";
                 for(const [ri,item] of curRefmods.entries()){
-                    const line=el("div");line.style.cssText="display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-                    line.append(el("span",item.refmod));
-                    const st=el("input");st.type="number";st.min="0";st.max="1";st.step="0.05";st.value=String(item.strength??1);st.style.width="64px";st.title="强度 (0-1)";
+                    const line=el("div");line.className="refmod-row";
+                    const nm=el("span",item.refmod);nm.className="refmod-name";
+                    const st=el("input");st.type="number";st.min="0";st.max="1";st.step="0.05";st.value=String(item.strength??1);st.title="强度 (0-1)";
                     st.onchange=()=>{const m=read();m.shared.refmods[ri].strength=Math.max(0,Math.min(1,Number(st.value)||0));write(m);};
-                    const cp=el("input");cp.type="number";cp.min="1";cp.max="10";cp.step="1";cp.value=String(item.copies??1);cp.style.width="52px";cp.title="副本数 (1-10)";
+                    const cp=el("input");cp.type="number";cp.min="1";cp.max="10";cp.step="1";cp.value=String(item.copies??1);cp.title="副本数 (1-10)";
                     cp.onchange=()=>{const m=read();m.shared.refmods[ri].copies=Math.max(1,Math.min(10,Math.round(Number(cp.value)||1)));write(m);};
-                    line.append(el("small","强度"),st,el("small","副本"),cp);
+                    line.append(nm,el("small","强度"),st,el("small","副本"),cp);
                     button(line,"移除",()=>{const m=read();m.shared.refmods.splice(ri,1);if(!m.shared.refmods.length)delete m.shared.refmods;write(m);draw();});
-                    rmBox.append(line);
+                    list.append(line);
                 }
+                rmBox.append(list);
             }else{
-                rmBox.append(el("small","可选：将固定主角打包为 RefMod 放入 models/refmods 后挂载，首镜与续拍均生效。"));
+                const empty=el("small","可选：将固定主角打包为 RefMod 放入 models/refmods 后挂载，首镜与续拍均生效。");
+                empty.className="refmod-empty";
+                rmBox.append(empty);
             }
             details.append(rmBox);
         }else for(const [key,label,kind] of [["pictures","共用图片 · 每行一个 input 相对路径","image"],["voices","共用音色 · 每行一个 input 相对路径","audio"]]){
@@ -435,7 +493,7 @@ function mount(node){
             removeShot.className="remove-shot";
             removeShot.disabled=doc.shots.length===1;
             removeShot.title=removeShot.disabled?"至少保留一个镜头":"删除当前镜头";
-            nav.insertBefore(removeShot,addShot.nextSibling);
+            nav.append(removeShot);
         }
         const id=current.id,set=(k,v,paint=false)=>updateShot(id,s=>{s[k]=v;},paint);
         const row=el("div");row.className="row";editor.append(row);
@@ -444,7 +502,9 @@ function mount(node){
             if(!desk())return;
             const name=v||modes[current.mode];
             const item=article.querySelector(".track .current");
-            if(item?.lastChild?.nodeType===Node.TEXT_NODE){
+            const cardTitle=item?.querySelector(".shot-card-title");
+            if(cardTitle)cardTitle.textContent=id+" · "+name;
+            else if(item?.lastChild?.nodeType===Node.TEXT_NODE){
                 const time=item.lastChild.textContent.split("\n").pop();
                 item.lastChild.textContent=id+" · "+name+"\n"+time;
             }
@@ -520,20 +580,39 @@ function mount(node){
             const assets=editor.querySelector(".desk-assets");assets.replaceChildren();
             cardPanel(assets,{doc,shot:current,commit:commitTo(id)});
             const writing=editor.querySelector(".desk-writing");
-            const inherit=el("label"),check=el("input");check.type="checkbox";check.checked=current.inherit_prompt!==false;
-            check.onchange=()=>set("inherit_prompt",check.checked,true);
-            inherit.className="inherit";inherit.append(check,document.createTextNode("继承公共提示词"));writing.prepend(inherit);
-            const finalText=el("details");finalText.append(el("summary","实际发送的完整提示词"));
-            const pre=el("pre");finalText.append(pre);writing.append(finalText);
             const compiledPrompt=()=>{
                 const m=read();
                 compile(m);
                 return m.shots.find(s=>s.id===id).prompt;
             };
-            promptTools(prompt,[
-                ["复制本镜提示词",()=>prompt.value],
-                ["复制完整提示词",compiledPrompt]
-            ]);
+            promptKeys(prompt);
+            const wHead=el("div");wHead.className="writing-head";
+            const wLeft=el("div");wLeft.className="writing-head-left";
+            const wTitle=el("strong","本镜 H3 提示词");
+            const charCount=el("span",prompt.value.length+" 字");charCount.className="char-count";
+            prompt.addEventListener("input",()=>{charCount.textContent=prompt.value.length+" 字";});
+            const inherit=el("label"),check=el("input");check.type="checkbox";check.checked=current.inherit_prompt!==false;
+            check.onchange=()=>set("inherit_prompt",check.checked,true);
+            inherit.className="inherit";inherit.append(check,document.createTextNode("继承公共"));
+            wLeft.append(wTitle,charCount,inherit);
+            const wRight=el("div");wRight.className="writing-head-right";
+            for(const [label,getText] of [["复制本镜",()=>prompt.value],["复制完整",compiledPrompt]]){
+                const cb=el("button",label);cb.type="button";
+                cb.onclick=async e=>{
+                    e.stopPropagation();
+                    try{
+                        const text=getText();
+                        if(!text?.trim()){showToast(article,"提示词为空","warn");return;}
+                        const ok=await copyPromptText(text,prompt.getRootNode());
+                        showToast(article,ok?label.slice(2)+"提示词已复制":"复制受限，请选中文字后按 Ctrl+C",ok?"info":"warn");
+                    }catch{showToast(article,"读取失败，请检查当前镜头","error");}
+                };
+                wRight.append(cb);
+            }
+            wHead.append(wLeft,wRight);
+            writing.prepend(wHead);
+            const finalText=el("details");finalText.append(el("summary","实际发送的完整提示词"));
+            const pre=el("pre");finalText.append(pre);writing.append(finalText);
             promptKeys(pre);
             finalText.ontoggle=()=>{if(finalText.open)paintPrompt(pre,compiledPrompt());};
             const syncPreview=()=>{if(finalText.open)finalText.ontoggle();};

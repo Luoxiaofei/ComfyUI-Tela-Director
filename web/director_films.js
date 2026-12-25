@@ -39,65 +39,104 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
     const dialog=element("dialog"),head=element("header"),title=element("h2","成片库");
     dialog.className="director-review film-library";
     dialog.setAttribute("aria-label","成片库");
-    const close=element("button","关闭");close.onclick=()=>dialog.close();head.append(title,close);
-    const tools=element("nav"),filter=element("select"),list=element("div"),viewer=element("section");
-    filter.setAttribute("aria-label","筛选成片");tools.append(filter);
-    list.className="film-list";viewer.textContent="正在读取成片…";
+    const close=element("button","关闭");close.type="button";close.onclick=()=>dialog.close();
+    head.append(title,close);
+
+    const tools=element("nav");tools.className="film-tools";
+    const filter=element("select");filter.setAttribute("aria-label","筛选成片");
+    const countBadge=element("span");countBadge.className="film-count";
+    tools.append(filter,countBadge);
+
+    const list=element("div");list.className="film-list";
+    const viewer=element("section");viewer.className="film-stage";viewer.textContent="正在读取成片…";
     const body=element("div");body.className="film-body";body.append(list,viewer);
     dialog.append(head,tools,body);
+
     const article=host.querySelector("article");
+    const stageHead=element("div");stageHead.className="film-stage-head";
+    const heading=element("strong");
+    const stageActions=element("div");stageActions.className="film-stage-actions";
+    const resSeg=element("div");resSeg.className="seg-group";resSeg.hidden=true;
+    const btn1x=element("button","1× 原画");btn1x.type="button";
+    const btn2x=element("button","2× 高清");btn2x.type="button";
+    resSeg.append(btn1x,btn2x);
+    const hdGen=element("button","高清放大 2×");hdGen.type="button";hdGen.hidden=true;
+    const ff=element("button","局部修脸 FaceFix…");ff.type="button";ff.className="btn-ff";ff.hidden=true;
+    stageActions.append(resSeg,hdGen,ff);
+    stageHead.append(heading,stageActions);
+
     const video=element("video");
     video.controls=true;video.playsInline=true;video.preload="auto";
     const status=element("small");status.setAttribute("role","status");
-    const heading=element("strong"), timeline=element("p");
-    const hd=element("button","高清放大 2×");
-    hd.type="button";hd.hidden=true;tools.append(hd);
-    const ff=element("button","局部修脸 FaceFix…");
-    ff.type="button";ff.hidden=true;tools.append(ff);
+    const timeline=element("p");
+
     async function openFaceFixModal(item){
         const version=Number(item.label.slice(1));
         if(!version)return;
         const modal=element("dialog");modal.className="director-review facefix-modal";
-        modal.style.cssText="width:min(1080px,94vw);max-width:94vw;max-height:88vh;overflow:hidden;padding:18px 20px;";
-        const shell=element("div");
-        shell.className="ff-shell";
-        shell.style.cssText="display:flex;flex-direction:column;gap:12px;max-height:calc(88vh - 36px);overflow:hidden;";
-        const mh=element("header");
-        mh.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex:0 0 auto;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,.1);";
+        const shell=element("div");shell.className="ff-shell";
+
+        const mh=element("header");mh.className="ff-head";
         const mt=element("h2",`多人局部修脸 FaceFix · ${item.shot} ${item.label}`);
-        mt.style.cssText="margin:0;font-size:16px;";
-        const headRight=element("div");
-        headRight.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-        const engLabel=element("small","引擎");engLabel.style.color="#9fb0c6";
-        const engSel=element("select");engSel.style.cssText="width:auto;min-width:190px;";
-        for(const [v,t] of [
-            ["h3","H3 视频重绘（中近景·参考图）"],
-            ["restore","极速复原（远景小脸·秒级）"],
-        ]){
-            engSel.append(Object.assign(element("option",t),{value:v}));
+        const mc=element("button","关闭");mc.type="button";mc.onclick=()=>modal.close();
+        mh.append(mt,mc);
+
+        let engineValue="h3";
+        let resValue=item.hd_facefix?"2x":"1x";
+
+        const ctrlBar=element("div");ctrlBar.className="ff-controls";
+        const engGroup=element("div");engGroup.className="ff-ctrl-group";
+        engGroup.append(element("small","引擎"));
+        const engSeg=element("div");engSeg.className="ff-seg";
+        const engBtns={};
+        for(const [v,t] of [["h3","H3 视频重绘"],["restore","极速复原"]]){
+            const b=element("button",t);b.type="button";b.setAttribute("aria-pressed",String(v===engineValue));
+            b.onclick=()=>{
+                if(engineValue===v)return;
+                engineValue=v;
+                for(const [k,node] of Object.entries(engBtns))node.setAttribute("aria-pressed",String(k===v));
+                if(currentPlan)renderPlan(currentPlan);
+            };
+            engBtns[v]=b;engSeg.append(b);
         }
-        const rmLabel=element("small","复原模型");rmLabel.style.color="#9fb0c6";rmLabel.hidden=true;
-        const rmSel=element("select");rmSel.style.cssText="width:auto;min-width:150px;";rmSel.hidden=true;
-        const detLabel=element("small","检测模型");detLabel.style.color="#9fb0c6";
-        const detSel=element("select");detSel.style.cssText="width:auto;min-width:150px;";
-        const resLabel=element("small","分辨率");resLabel.style.color="#9fb0c6";
-        const resSel=element("select");resSel.style.cssText="width:auto;min-width:160px;";
-        for(const [v,t] of [["1x","1× 原尺寸（存为新版本）"],["2x","2× 高清修脸（推荐远景）"]]){
-            resSel.append(Object.assign(element("option",t),{value:v}));
+        engGroup.append(engSeg);
+
+        const resGroup=element("div");resGroup.className="ff-ctrl-group";
+        resGroup.append(element("small","分辨率"));
+        const resSegModal=element("div");resSegModal.className="ff-seg";
+        const resBtns={};
+        for(const [v,t] of [["1x","1× 原画"],["2x","2× 高清"]]){
+            const b=element("button",t);b.type="button";b.setAttribute("aria-pressed",String(v===resValue));
+            b.onclick=()=>{
+                if(resValue===v)return;
+                resValue=v;
+                for(const [k,node] of Object.entries(resBtns))node.setAttribute("aria-pressed",String(k===v));
+                loadPlan(detSel.value);
+            };
+            resBtns[v]=b;resSegModal.append(b);
         }
-        resSel.value=item.hd_facefix?"2x":"1x";
-        const mc=element("button","取消");mc.type="button";mc.onclick=()=>modal.close();
-        headRight.append(engLabel,engSel,rmLabel,rmSel,resLabel,resSel,detLabel,detSel,mc);
-        mh.append(mt,headRight);
-        const content=element("div");
-        content.style.cssText="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;";
-        const foot=element("footer");
-        foot.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex:0 0 auto;padding-top:10px;border-top:1px solid rgba(255,255,255,.1);";
-        foot.hidden=true;
-        shell.append(mh,content,foot);
+        resGroup.append(resSegModal);
+
+        const rmGroup=element("div");rmGroup.className="ff-ctrl-group";rmGroup.hidden=true;
+        rmGroup.append(element("small","复原模型"));
+        const rmSel=element("select");
+        rmGroup.append(rmSel);
+
+        const detGroup=element("div");detGroup.className="ff-ctrl-group";
+        detGroup.append(element("small","检测模型"));
+        const detSel=element("select");
+        detGroup.append(detSel);
+
+        ctrlBar.append(engGroup,resGroup,rmGroup,detGroup);
+
+        const content=element("div");content.className="ff-content";
+        const foot=element("footer");foot.className="ff-foot";foot.hidden=true;
+
+        shell.append(mh,ctrlBar,content,foot);
         modal.append(shell);article.append(modal);
         modal.onclose=()=>modal.remove();
         modal.showModal();
+
         let catalog={yolo_models:[],restore_models:[]};
         try{
             const catRes=await api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"});
@@ -106,6 +145,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         for(const m of (catalog.yolo_models||[])){
             detSel.append(Object.assign(element("option",m),{value:m}));
         }
+
         let currentPlan=null;
         function syncRestoreModels(list){
             const prev=rmSel.value;
@@ -121,9 +161,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
             if(!modal.open||!plan)return;
             const restoreModels=plan.restore_models||catalog.restore_models||[];
             syncRestoreModels(restoreModels);
-            const isRestore=engSel.value==="restore";
-            rmLabel.hidden=!isRestore;
-            rmSel.hidden=!isRestore||!restoreModels.length;
+            const isRestore=engineValue==="restore";
+            rmGroup.hidden=!isRestore||!restoreModels.length;
 
             content.replaceChildren();
             foot.hidden=true;foot.replaceChildren();
@@ -132,13 +171,10 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 content.append(element("p","未检测到可稳定跟踪的人脸。可以尝试切换更强的人脸检测模型（如 face_yolov8m.pt）。"));
                 return;
             }
-            const grid=element("div");
-            grid.style.cssText="display:grid;grid-template-columns:minmax(270px,360px) minmax(0,1fr);gap:18px;flex:1;min-height:0;overflow:hidden;align-items:stretch;";
-            const previewCol=element("div");
-            previewCol.style.cssText="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:#11151c;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;min-height:0;overflow:hidden;";
+            const grid=element("div");grid.className="ff-grid";
+            const previewCol=element("div");previewCol.className="ff-preview";
             if(plan.preview_image){
                 const img=element("img");img.src=plan.preview_image;img.alt="人脸编号预览";
-                img.style.cssText="max-height:58vh;max-width:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;display:block;cursor:zoom-in;";
                 img.onclick=()=>{
                     const d=element("dialog"),h=element("header"),st=element("div"),full=element("img"),cl=element("button","×");
                     d.className="lightbox";cl.type="button";cl.onclick=()=>d.close();
@@ -150,19 +186,12 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 };
                 previewCol.append(img);
             }
-            const cap=element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张人脸（输出 ${plan.target_size||plan.size}）`);
-            cap.style.cssText="color:#9fb0c6;font-size:12px;text-align:center;";
-            previewCol.append(cap);
+            previewCol.append(element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张人脸（输出 ${plan.target_size||plan.size}）`));
 
-            const rightCol=element("div");
-            rightCol.style.cssText="display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;padding-right:4px;";
+            const rightCol=element("div");rightCol.className="ff-cards";
             const addBanner=(text,tone="info")=>{
-                const styles={
-                    warn:"background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.42);color:#fcd34d;",
-                    info:"background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.35);color:#bae6fd;",
-                };
                 const tip=element("div",text);
-                tip.style.cssText=`padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;${styles[tone]||styles.info}`;
+                tip.className="ff-banner is-"+tone;
                 rightCol.append(tip);
             };
 
@@ -171,60 +200,51 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
             }
             const missingRestore=isRestore&&!restoreModels.length;
             if(missingRestore){
-                addBanner("未检测到人脸复原模型：请将 GFPGANv1.4.pth、RestoreFormer.pth 或 codeformer.onnx（约 340 MB）放入 ComfyUI 的 models/facerestore_models/ 目录，然后重新打开此弹窗。","warn");
+                addBanner("未检测到人脸复原模型：请将 GFPGANv1.4.pth、RestoreFormer.pth 或 codeformer.onnx 放入 ComfyUI 的 models/facerestore_models/ 目录，然后重新打开此弹窗。","warn");
             }
             const minDim=Math.min(...faces.map(f=>Math.min(f.bw,f.bh)));
-            if(resSel.value==="1x"&&minDim<42){
+            if(resValue==="1x"&&minDim<42){
                 addBanner(restoreModels.length
-                    ?"提示：检测到远景小脸（< 42px）。建议在右上角切换为「2× 高清修脸」，极远景也可尝试「极速复原」模式（秒级且不易画花脸）。"
-                    :"提示：检测到远景小脸（< 42px），在原尺寸贴回会被像素上限锁死。建议在右上角切换为「2× 高清修脸」。","warn");
-            }else if(resSel.value==="2x"&&!isRestore&&minDim<55){
+                    ?"提示：检测到远景小脸（< 42px）。建议在上方切换为「2× 高清」，极远景也可尝试「极速复原」模式（秒级且不易画花脸）。"
+                    :"提示：检测到远景小脸（< 42px），在原尺寸贴回会被像素上限锁死。建议切换为「2× 高清」。","warn");
+            }else if(resValue==="2x"&&!isRestore&&minDim<55){
                 addBanner(restoreModels.length
                     ?"提示：2× 下人脸仍偏小（< 55px）。H3 已自动启用自适应像素上限防花脸，建议强度选 0.30~0.40；也可切到「极速复原」模式对比效果。"
                     :"提示：2× 下人脸仍偏小（< 55px）。H3 已自动启用自适应像素上限防花脸，建议强度选 0.30~0.40 轻修。","info");
             }
-            if(resSel.value==="2x"&&!plan.hd_exists){
+            if(resValue==="2x"&&!plan.hd_exists){
                 addBanner("提示：该版本尚无 2× 高清版，提交后将自动先执行 RelayVSR 2× 放大（并独立保留干净底片 shot_2x_base.mp4），再在高清画面上逐人修脸。","info");
             }
 
             const rowsState=[];
-            const footInfo=element("small",resSel.value==="2x"
+            const footInfo=element("small",resValue==="2x"
                 ?`${item.shot} ${item.label} · 将写入高清 ${plan.target_size||plan.size}（shot_2x.mp4），整集高清拼接自动复用`
                 :`${item.shot} ${item.label} · ${plan.size} · ${plan.frames} 帧 · 按勾选顺序逐人修脸，原音轨与母版不变`);
-            footInfo.style.cssText="color:#9fb0c6;font-size:12px;";
-            const go=element("button","确认提交修脸");go.type="button";
-            go.style.cssText="background:#2c5048;border-color:#477c6b;color:#eefbf6;padding:8px 18px;font-weight:600;border-radius:6px;white-space:nowrap;cursor:pointer;";
+            const go=element("button","确认提交修脸");go.type="button";go.className="ff-submit";
             const updateBtn=()=>{
                 const count=rowsState.filter(r=>r.check.checked).length;
                 if(missingRestore){
                     go.disabled=true;
-                    go.style.opacity="0.45";
                     go.textContent="请先放入复原模型";
                     return;
                 }
                 go.disabled=count===0;
-                go.style.opacity=count?"1":"0.45";
                 go.textContent=count
                     ?`确认提交${isRestore?"极速复原":"修脸"}（已选 ${count} 人）`
                     :"请至少勾选 1 位人物";
             };
             for(const face of faces){
                 const color=face.color||"#2ed573";
-                const card=element("div");
-                card.style.cssText=`display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:10px;background:#222833;border:1px solid rgba(255,255,255,.1);border-left:3px solid ${color};`;
-                const topRow=element("div");
-                topRow.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;";
-                const head=element("div");
-                head.style.cssText="display:flex;align-items:center;gap:8px;flex:0 0 auto;";
+                const card=element("div");card.className="ff-card";
+                card.style.setProperty("--face-color",color);
+                const topRow=element("div");topRow.className="ff-card-top";
+                const fHead=element("div");fHead.className="ff-card-head";
                 const check=element("input");check.type="checkbox";check.checked=true;
-                check.style.cssText=`width:16px;height:16px;margin:0;flex:0 0 auto;cursor:pointer;accent-color:${color};`;
                 const badge=element("strong",`#${face.id} ${face.pos_label}`);
-                badge.style.cssText=`color:${color};font-size:14px;font-weight:700;cursor:pointer;`;
                 badge.onclick=()=>{check.checked=!check.checked;updateBtn();};
                 const metaTxt=element("small",`${face.bw}×${face.bh}px · ${Math.round((face.avg_conf||0)*100)}%`);
-                metaTxt.style.cssText="color:#97a8bd;font-size:12px;";
-                head.append(check,badge,metaTxt);
-                const denSel=element("select");denSel.style.cssText="width:auto;min-width:210px;flex:0 0 auto;";
+                fHead.append(check,badge,metaTxt);
+                const denSel=element("select");
                 if(isRestore){
                     for(const [v,t] of [
                         ["0.5","0.50 · 轻度自然"],
@@ -244,43 +264,36 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         denSel.append(Object.assign(element("option",t),{value:v}));
                     }
                 }
-                topRow.append(head,denSel);
+                topRow.append(fHead,denSel);
                 check.onchange=updateBtn;
 
                 const rowState={face_id:face.id,check,denSel,portrait:""};
                 if(isRestore){
                     const note=element("small","极速复原使用通用人脸先验逐帧清晰化并自动匹配原脸光影，不读取人物参考图。");
-                    note.style.cssText="color:#8ea0b8;font-size:11px;";
+                    note.className="ff-note";
                     card.append(topRow,note);
                 }else{
                     const candidates=[...(plan.pictures||[])];
-                    const selBar=element("div");
-                    selBar.style.cssText="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px;";
-                    const thumbWrap=element("div");
-                    thumbWrap.style.cssText="width:48px;height:48px;border-radius:6px;overflow:hidden;flex:0 0 48px;display:grid;place-items:center;background:rgba(0,0,0,.25);border:1px dashed rgba(255,255,255,.25);font-size:11px;color:rgba(255,255,255,.55);";
-                    const textWrap=element("div");
-                    textWrap.style.cssText="flex:1;min-width:120px;display:flex;flex-direction:column;gap:2px;overflow:hidden;";
+                    const selBar=element("div");selBar.className="ff-selbar";
+                    const thumbWrap=element("div");thumbWrap.className="ff-thumb";
+                    const textWrap=element("div");textWrap.className="ff-filemeta";
                     const subHint=element("small","引导人物参考图（半身照自动裁大头照）");
-                    subHint.style.cssText="color:#8ea0b8;font-size:11px;";
                     const fileText=element("span","不带人物图（自然清晰化）");
-                    fileText.style.cssText="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
                     textWrap.append(subHint,fileText);
                     const libBtn=element("button","素材库…");libBtn.type="button";
                     const upBtn=element("button","上传本地图…");upBtn.type="button";
                     const clearBtn=element("button","不带图");clearBtn.type="button";clearBtn.hidden=true;
                     selBar.append(thumbWrap,textWrap,libBtn,upBtn,clearBtn);
 
-                    const strip=element("div");
-                    strip.style.cssText="display:flex;gap:8px;flex-wrap:wrap;align-items:center;";
+                    const strip=element("div");strip.className="ff-strip";
 
                     function renderStrip(){
                         strip.replaceChildren();
                         for(const p of candidates){
                             const b=element("button");b.type="button";b.title=p;
                             const active=rowState.portrait===p;
-                            b.style.cssText=`width:56px;height:56px;padding:0;border-radius:6px;overflow:hidden;cursor:pointer;background:rgba(0,0,0,.3);border:1px solid ${active?color:"rgba(255,255,255,.15)"};outline:${active?`2px solid ${color}`:"none"};outline-offset:1px;`;
+                            if(active)b.classList.add("is-active");
                             const im=element("img");im.src=mediaUrl("input",p);im.loading="lazy";im.alt=p.split("/").pop();
-                            im.style.cssText="width:100%;height:100%;object-fit:cover;display:block;";
                             b.append(im);
                             b.onclick=()=>setPortrait(active?"":p);
                             strip.append(b);
@@ -293,18 +306,15 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         if(rowState.portrait&&!candidates.includes(rowState.portrait))candidates.push(rowState.portrait);
                         if(rowState.portrait){
                             const im=element("img");im.src=mediaUrl("input",rowState.portrait);im.alt="已选参考图";
-                            im.style.cssText="width:100%;height:100%;object-fit:cover;cursor:zoom-in;display:block;";
                             im.onclick=()=>previewPortrait(article,rowState.portrait);
-                            thumbWrap.style.borderStyle="solid";
-                            thumbWrap.style.borderColor=color;
+                            thumbWrap.classList.add("has-img");
                             thumbWrap.replaceChildren(im);
                             const name=rowState.portrait.replaceAll("\\","/").split("/").pop();
                             fileText.textContent=name;fileText.title=rowState.portrait;
                             clearBtn.hidden=false;
                             if(denSel.value==="0.3")denSel.value="0.5";
                         }else{
-                            thumbWrap.style.borderStyle="dashed";
-                            thumbWrap.style.borderColor="rgba(255,255,255,.25)";
+                            thumbWrap.classList.remove("has-img");
                             thumbWrap.textContent="无图";
                             fileText.textContent="不带人物图（自然清晰化）";fileText.title="";
                             clearBtn.hidden=true;
@@ -352,9 +362,9 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 try{
                     await facefixShot(item.shot,version,{
                         targets,
-                        engine:engSel.value,
+                        engine:engineValue,
                         restore_model:rmSel.value,
-                        resolution:resSel.value,
+                        resolution:resValue,
                         detector_model:detSel.value,
                         facefix_megapixels:1.25,
                     });
@@ -373,7 +383,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 const planRes=await api.fetchApi("/tela-director/facefix-plan",{
                     method:"POST",
                     headers:{"Content-Type":"application/json"},
-                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||"",resolution:resSel.value}),
+                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||"",resolution:resValue}),
                 });
                 if(!planRes.ok)throw Error(await planRes.text());
                 const plan=await planRes.json();
@@ -387,11 +397,10 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 content.replaceChildren(element("p","检测失败："+err.message));
             }
         }
-        engSel.onchange=()=>{if(currentPlan)renderPlan(currentPlan);};
         detSel.onchange=()=>loadPlan(detSel.value);
-        resSel.onchange=()=>loadPlan(detSel.value);
         await loadPlan(detSel.value);
     }
+
     let selectedPath;
     const ready=()=>{status.textContent="";};
     video.oncanplay=video.onplaying=ready;
@@ -411,50 +420,60 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         for(const [value,label] of [["","全部成片"],["edits","拼接成片"],...ids.map(id=>[id,id+(id===current?" · 当前镜":"")])]){
             const option=element("option",label);option.value=value;filter.append(option);
         }
+        function addBadge(box,text,cls){
+            const s=element("span",text);s.className="film-badge "+cls;box.append(s);
+        }
         function render(){
-            list.replaceChildren();hd.hidden=true;ff.hidden=true;
+            list.replaceChildren();resSeg.hidden=true;hdGen.hidden=true;ff.hidden=true;
             const visible=items.filter(item=>!filter.value||(filter.value==="edits"?!item.shot:item.shot===filter.value));
+            countBadge.textContent=`共 ${visible.length} 份成片`;
             if(!visible.length){
                 video.pause();video.removeAttribute("src");video.load();selectedPath=null;
                 viewer.textContent="这里还没有成片";return;
             }
             for(const item of visible){
                 const label=item.shot?[item.shot,item.label,item.title].filter(Boolean).join(" · "):item.label;
-                const b=element("button",label),time=new Date(item.updated*1000).toLocaleString();
-                b.type="button";b.setAttribute("aria-pressed","false");
-                if(item.hd)b.append(element("small",item.hd_facefix?"已有高清 2× · 已修脸":"已有高清 2×"));
-                if(item.preview)b.append(element("small","仅预览 · 无完整母版"));
-                if(item.derived)b.append(element("small",(item.operation==="facefix"?"修脸版 · 来自 ":"接缝版 · 来自 ")+item.derived));
-                if(item.seconds!=null)b.append(element("small",(item.derived?"处理耗时 ":"生成耗时 ")+item.seconds.toFixed(1)+" 秒"));
-                b.append(element("small",time+(item.frames?" · "+(item.frames/24).toFixed(2)+" 秒":"")));
+                const b=element("button");b.type="button";b.className="film-item";b.setAttribute("aria-pressed","false");
+                b.append(element("strong",label));
+                const badges=element("div");badges.className="film-badges";
+                if(!item.shot)addBadge(badges,item.label.includes("2×")?"高清成片 2×":"拼接成片","badge-edit");
+                if(item.hd)addBadge(badges,item.hd_facefix?"HD 2× · 已修脸":"HD 2×","badge-hd");
+                if(item.derived)addBadge(badges,item.operation==="facefix"?"修脸版 · "+item.derived:"接缝版 · "+item.derived,item.operation==="facefix"?"badge-ff":"badge-seam");
+                if(item.preview)addBadge(badges,"仅预览","badge-preview");
+                if(badges.children.length)b.append(badges);
+                const metaParts=[new Date(item.updated*1000).toLocaleString()];
+                if(item.frames)metaParts.push((item.frames/24).toFixed(2)+"s");
+                if(item.seconds!=null)metaParts.push((item.derived?"处理 ":"生成 ")+item.seconds.toFixed(1)+"s");
+                b.append(element("small",metaParts.join(" · ")));
+
                 b.onclick=()=>{
                     for(const row of list.children)row.setAttribute("aria-pressed",String(row===b));
-                    heading.textContent=label;
-                    hd.hidden=!item.shot||(!item.hd&&item.preview);
+                    const playSource=(use2x)=>{
+                        const target=use2x?item.path.replace(/shot\.mp4$/,"shot_2x.mp4"):item.path;
+                        selectedPath=target;
+                        heading.textContent=label+(use2x?" · 高清 2×":"");
+                        btn1x.setAttribute("aria-pressed",String(!use2x));
+                        btn2x.setAttribute("aria-pressed",String(use2x));
+                        status.textContent="正在加载视频…";
+                        video.src=mediaUrl("output",target);
+                        video.load();
+                    };
+                    resSeg.hidden=!item.shot||!item.hd;
+                    hdGen.hidden=!item.shot||item.hd||item.preview;
                     ff.hidden=!facefixShot||!item.shot||item.preview;
                     ff.onclick=()=>openFaceFixModal(item);
-                    hd.textContent=item.hd?"播放高清 2×":"高清放大 2×";
-                    hd.onclick=()=>{
-                        if(!item.hd){
-                            dialog.close();exportShot(item);return;
-                        }
-                        const high=selectedPath===item.path;
-                        selectedPath=high?item.path.replace(/shot\.mp4$/,"shot_2x.mp4"):item.path;
-                        hd.textContent=high?"返回原尺寸":"播放高清 2×";
-                        heading.textContent=label+(high?" · 高清 2×":"");
-                        video.src=mediaUrl("output",selectedPath);video.load();
-                    };
+                    hdGen.onclick=()=>{dialog.close();exportShot(item);};
+                    btn1x.onclick=()=>playSource(false);
+                    btn2x.onclick=()=>playSource(true);
                     timeline.textContent=item.timeline?.join(" → ")||"";
                     timeline.hidden=!timeline.textContent;
-                    if(!viewer.contains(video))viewer.replaceChildren(heading,video,status,timeline);
-                    if(selectedPath===item.path && !video.error)return;
-                    selectedPath=item.path;
-                    status.textContent="正在加载视频…";
-                    video.src=mediaUrl("output",item.path);
-                    video.load();
+                    if(!viewer.contains(video))viewer.replaceChildren(stageHead,video,status,timeline);
+                    const sameBase=selectedPath===item.path||selectedPath===item.path.replace(/shot\.mp4$/,"shot_2x.mp4");
+                    if(sameBase&&!video.error)return;
+                    playSource(false);
                 };
                 list.append(b);
-                if(item.path===selectedPath)b.click();
+                if(item.path===selectedPath||item.path.replace(/shot\.mp4$/,"shot_2x.mp4")===selectedPath)b.click();
             }
             if(!list.querySelector('[aria-pressed="true"]'))list.firstElementChild?.click();
         }

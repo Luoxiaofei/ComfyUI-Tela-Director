@@ -65,7 +65,7 @@ function compare(host,doc,s,index,adopt){
     }
     for(let i=0;i<2;i++){
         const col=el("section"),sel=el("select"),v=el("video");col.append(sel,v);cols.append(col);
-        for(const n of versions){const o=el("option",fmt(n)+(index[s.id][n].derived_from?" · 接缝版":""));o.value=n;sel.append(o);}
+        for(const n of versions){const info=index[s.id][n];const tag=info.derived_from?(info.operation==="facefix"?" · 修脸版":" · 接缝版"):"";const o=el("option",fmt(n)+tag);o.value=n;sel.append(o);}
         const chosen=adopted(index,s);sel.value=i?(versions.find(n=>n!==chosen)||chosen):chosen;
         v.preload="metadata";v.playsInline=true;v.muted=!!i;sel.onchange=update;
         selectors.push(sel);players.push(v);

@@ -111,7 +111,8 @@ export function arrangeDesk({article, main, aside, editor, nav, row, times, ref,
     const name=row.querySelector("input").closest("label");
     name.className="shot-name";
     nav.className="shot-actions";
-    tools.append(element("small",shot.id),name,nav);
+    const idPill=element("small",shot.id);idPill.className="shot-id-pill";
+    tools.append(idPill,name,nav);
     const key = JSON.stringify([doc.project, shot.id]);
     const widths = node.properties.director_column_widths ??= {};
     const width = element("input");
@@ -119,7 +120,7 @@ export function arrangeDesk({article, main, aside, editor, nav, row, times, ref,
     width.min = "28";
     width.max = "72";
     width.value = widths[key] ?? 42;
-    const label = element("label", "素材栏宽度");
+    const label = element("label", "素材栏宽度");label.className="width-slider";
     label.append(width);tools.append(label);
     const grid = element("div");grid.className = "desk-grid";
     const resize = () => grid.style.setProperty("--asset-width", width.value + "%");
@@ -140,6 +141,7 @@ export function arrangeDesk({article, main, aside, editor, nav, row, times, ref,
     const promptBox = prompt.closest("label");
     writing.append(promptBox);
     const tokens = element("nav");
+    tokens.className="token-bar";
     tokens.setAttribute("aria-label","插入素材编号");
     for(const item of labels){
         const token=item.slice(0,item.indexOf(">")+1);
@@ -202,7 +204,15 @@ export function arrangeDesk({article, main, aside, editor, nav, row, times, ref,
         recipe.append(source);
         if(!shot.source)source.prepend(element("strong","请选择续拍来源"));
     }
-    const seed=times.querySelector("input").closest("label");
-    seed.className="shot-seed";length.append(seed);
+    const seedInput=times.querySelector("input");
+    const seed=seedInput.closest("label");
+    seed.className="shot-seed";
+    const dice=element("button","🎲");dice.type="button";dice.className="seed-dice";dice.title="随机种子";dice.disabled=!!shot.imported_frames;
+    dice.onclick=()=>{
+        seedInput.value=String(Math.floor(Math.random()*900000)+100000);
+        seedInput.dispatchEvent(new Event("input"));
+        seedInput.dispatchEvent(new Event("change"));
+    };
+    length.append(seed,dice);
     editor.replaceChildren(tools,recipe,grid,monitor);
 }

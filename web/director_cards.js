@@ -191,11 +191,11 @@ export function cardPanel(parent,{doc,shot,commit}) {
             const foot=el("div");foot.className="slot-foot";
             const picOpt=(isImage&&slot==="pictures"&&path)?((shot?.picture_options?.[path])||(doc.shared?.picture_options?.[path])||null):null;
             const badges=[];
-            if(picOpt?.prompt_only)badges.push("仅氛围");
-            if(picOpt?.size_mode==="max")badges.push("高精");
-            else if(picOpt?.size_mode==="custom"&&picOpt.megapixels)badges.push(picOpt.megapixels+"MP");
-            const tagText=label.replace(/[<>]/g,"")+(badges.length?" · "+badges.join("/"):"");
-            const tag=el("strong",tagText);tag.title=name+(badges.length?" ("+badges.join(", ")+")":"");foot.append(tag);
+            if(picOpt?.prompt_only)badges.push(["仅氛围","is-prompt"]);
+            if(picOpt?.size_mode==="max")badges.push(["高精","is-size"]);
+            else if(picOpt?.size_mode==="custom"&&picOpt.megapixels)badges.push([picOpt.megapixels+"MP","is-size"]);
+            const tagText=label.replace(/[<>]/g,"");
+            const tag=el("strong",tagText);tag.title=name+(badges.length?" ("+badges.map(b=>b[0]).join(", ")+")":"");foot.append(tag);
             if(path){
                 const media=el(isImage?"img":"audio");media.title=path;
                 if(isImage){
@@ -209,6 +209,14 @@ export function cardPanel(parent,{doc,shot,commit}) {
                     };
                     a.href=mediaUrl("input",path);a.onclick=e=>{e.preventDefault();zoom(host,a.href,path);};
                     a.append(media);c.append(a,dims);
+                    if(badges.length){
+                        const badgeBox=el("div");badgeBox.className="slot-badges";
+                        for(const [text,cls] of badges){
+                            const pill=el("span",text);pill.className="slot-badge "+cls;
+                            badgeBox.append(pill);
+                        }
+                        c.append(badgeBox);
+                    }
                 }else{
                     media.preload="metadata";
                     const play=btn(c,"▶",()=>media.paused?media.play():media.pause());
@@ -346,8 +354,14 @@ export function cardPanel(parent,{doc,shot,commit}) {
     }
     section("pictures","参考图片");section("voices","独立音色");
     const order=el("div");order.className="loader-order";order.append(el("small",shot?"本镜发送给模型的顺序":"公共素材顺序"));
-    const tags=[];
-    for(const [key,label] of [["pictures","Picture"],["voices","Audio"]])
-        for(let i=1;i<=count(key);i++)tags.push(label+" "+i);
-    order.append(el("div",tags.join(" · ")||"尚未选择素材"));host.append(order);
+    const chips=el("div");chips.className="order-chips";
+    for(const [key,label,cls] of [["pictures","Picture","is-pic"],["voices","Audio","is-aud"]]){
+        for(let i=1;i<=count(key);i++){
+            const chip=el("span",label+" "+i);chip.className="order-chip "+cls;
+            chips.append(chip);
+        }
+    }
+    if(chips.children.length)order.append(chips);
+    else{const empty=el("span","尚未选择素材");empty.className="order-empty";order.append(empty);}
+    host.append(order);
 }
