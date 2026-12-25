@@ -1,10 +1,38 @@
 import {api} from "../../scripts/api.js";
 import {mediaUrl} from "./director_media.js";
+import {pick} from "./director_cards.js";
 
 function element(tag,text){
     const node=document.createElement(tag);
     if(text)node.textContent=text;
     return node;
+}
+
+async function uploadPortrait(file){
+    if(file.type&&!file.type.startsWith("image/"))throw Error("请选择图片文件。");
+    const body=new FormData();
+    body.append("image",file);body.append("type","input");body.append("subfolder","director_assets");
+    const r=await api.fetchApi("/upload/image",{method:"POST",body});
+    if(!r.ok)throw Error(await r.text());
+    const item=await r.json();
+    return [item.subfolder,item.name].filter(Boolean).join("/");
+}
+
+function previewPortrait(host,path){
+    const name=path.replaceAll("\\","/").split("/").pop();
+    const d=element("dialog"),head=element("header"),stage=element("div"),img=element("img");
+    d.className="lightbox";d.setAttribute("aria-label","人物参考图预览 · "+name);
+    const title=element("strong",name);title.title=path;
+    const close=element("button","×");close.type="button";close.setAttribute("aria-label","关闭预览");close.onclick=()=>d.close();
+    head.append(title,close);
+    stage.className="preview-stage";img.alt=name;img.src=mediaUrl("input",path);
+    stage.append(img);d.append(head,stage);host.append(d);
+    d.onclick=e=>{
+        if(e.target!==d)return;
+        const r=d.getBoundingClientRect();
+        if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();
+    };
+    d.onclose=()=>d.remove();d.showModal();
 }
 
 export async function openFilms(host,project,current,exportShot,facefixShot){
@@ -87,8 +115,10 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     go.textContent=count?`确认提交修脸（已选 ${count} 人）`:"请至少勾选 1 位人物";
                 };
                 for(const face of faces){
-                    const row=element("div");
-                    row.style.cssText="display:grid;grid-template-columns:auto 1fr 1fr;gap:8px;align-items:center;padding:8px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);";
+                    const card=element("div");
+                    card.style.cssText="display:grid;gap:8px;padding:10px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);";
+                    const topRow=element("div");
+                    topRow.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
                     const head=element("label");head.style.cssText="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;";
                     const check=element("input");check.type="checkbox";check.checked=true;
                     const badge=element("strong",`#${face.id} ${face.pos_label}`);
@@ -96,11 +126,6 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     const metaTxt=element("small",`${face.bw}×${face.bh}px · ${Math.round((face.avg_conf||0)*100)}%`);
                     metaTxt.style.opacity="0.75";
                     head.append(check,badge,metaTxt);
-                    const portSel=element("select");portSel.style.minWidth="0";
-                    portSel.append(Object.assign(element("option","不带人物图（自然清晰化）"),{value:""}));
-                    for(const p of (plan.pictures||[])){
-                        portSel.append(Object.assign(element("option",p),{value:p}));
-                    }
                     const denSel=element("select");denSel.style.minWidth="0";
                     for(const [v,t] of [
                         ["0.3","0.30 · 微修保表情（1步）"],
@@ -110,13 +135,86 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     ]){
                         denSel.append(Object.assign(element("option",t),{value:v}));
                     }
-                    portSel.onchange=()=>{
-                        if(portSel.value&&denSel.value==="0.3")denSel.value="0.5";
+                    topRow.append(head,denSel);
+
+                    const rowState={face_id:face.id,check,denSel,portrait:""};
+                    const candidates=[...(plan.pictures||[])];
+
+                    const selBar=element("div");
+                    selBar.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+                    const thumbWrap=element("div");
+                    thumbWrap.style.cssText="width:44px;height:44px;border-radius:4px;overflow:hidden;flex:0 0 44px;display:grid;place-items:center;background:rgba(0,0,0,.25);border:1px dashed rgba(255,255,255,.25);font-size:11px;color:rgba(255,255,255,.55);";
+                    const fileText=element("span","不带人物图（自然清晰化）");
+                    fileText.style.cssText="flex:1;min-width:120px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                    const libBtn=element("button","素材库…");libBtn.type="button";
+                    const upBtn=element("button","上传本地图…");upBtn.type="button";
+                    const clearBtn=element("button","不带图");clearBtn.type="button";clearBtn.hidden=true;
+                    selBar.append(thumbWrap,fileText,libBtn,upBtn,clearBtn);
+
+                    const strip=element("div");
+                    strip.style.cssText="display:flex;gap:6px;flex-wrap:wrap;align-items:center;";
+
+                    function renderStrip(){
+                        strip.replaceChildren();
+                        for(const p of candidates){
+                            const b=element("button");b.type="button";b.title=p;
+                            const active=rowState.portrait===p;
+                            b.style.cssText=`width:48px;height:48px;padding:0;border-radius:4px;overflow:hidden;cursor:pointer;background:rgba(0,0,0,.3);border:1px solid ${active?(face.color||"#2ed573"):"rgba(255,255,255,.15)"};outline:${active?`2px solid ${face.color||"#2ed573"}`:"none"};outline-offset:1px;`;
+                            const im=element("img");im.src=mediaUrl("input",p);im.loading="lazy";im.alt=p.split("/").pop();
+                            im.style.cssText="width:100%;height:100%;object-fit:cover;display:block;";
+                            b.append(im);
+                            b.onclick=()=>setPortrait(active?"":p);
+                            strip.append(b);
+                        }
+                        strip.hidden=!candidates.length;
+                    }
+
+                    function setPortrait(p){
+                        rowState.portrait=p||"";
+                        if(rowState.portrait&&!candidates.includes(rowState.portrait))candidates.push(rowState.portrait);
+                        if(rowState.portrait){
+                            const im=element("img");im.src=mediaUrl("input",rowState.portrait);im.alt="已选参考图";
+                            im.style.cssText="width:100%;height:100%;object-fit:cover;cursor:zoom-in;display:block;";
+                            im.onclick=()=>previewPortrait(article,rowState.portrait);
+                            thumbWrap.style.borderStyle="solid";
+                            thumbWrap.style.borderColor=face.color||"#2ed573";
+                            thumbWrap.replaceChildren(im);
+                            const name=rowState.portrait.replaceAll("\\","/").split("/").pop();
+                            fileText.textContent=name;fileText.title=rowState.portrait;
+                            clearBtn.hidden=false;
+                            if(denSel.value==="0.3")denSel.value="0.5";
+                        }else{
+                            thumbWrap.style.borderStyle="dashed";
+                            thumbWrap.style.borderColor="rgba(255,255,255,.25)";
+                            thumbWrap.textContent="无图";
+                            fileText.textContent="不带人物图（自然清晰化）";fileText.title="";
+                            clearBtn.hidden=true;
+                        }
+                        renderStrip();
+                    }
+
+                    libBtn.onclick=()=>pick(article,"image",`选择引导人物图 · #${face.id} ${face.pos_label}`,rowState.portrait,p=>setPortrait(p));
+                    upBtn.onclick=()=>{
+                        const input=element("input");input.type="file";input.accept="image/*";
+                        input.onchange=async()=>{
+                            if(!input.files[0])return;
+                            upBtn.disabled=true;
+                            const old=upBtn.textContent;upBtn.textContent="上传中…";
+                            try{
+                                const uploaded=await uploadPortrait(input.files[0]);
+                                setPortrait(uploaded);
+                            }catch(err){alert(err.message);}
+                            finally{upBtn.disabled=false;upBtn.textContent=old;}
+                        };
+                        input.click();
                     };
+                    clearBtn.onclick=()=>setPortrait("");
                     check.onchange=updateBtn;
-                    row.append(head,portSel,denSel);
-                    listBox.append(row);
-                    rowsState.push({face_id:face.id,check,portSel,denSel});
+
+                    setPortrait("");
+                    card.append(topRow,selBar,strip);
+                    listBox.append(card);
+                    rowsState.push(rowState);
                 }
                 content.append(listBox);
                 content.append(element("small",`目标版本：${item.shot} ${item.label}（${plan.size}，${plan.frames} 帧）。将按勾选顺序逐人局部修脸并贴回原画，保存为新「修脸版」，原音轨、接缝与母版保持不变。`));
@@ -125,7 +223,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 go.onclick=async()=>{
                     const targets=rowsState.filter(r=>r.check.checked).map(r=>({
                         face_id:r.face_id,
-                        portrait:r.portSel.value,
+                        portrait:r.portrait,
                         denoise:Number(r.denSel.value),
                     }));
                     if(!targets.length)return;
