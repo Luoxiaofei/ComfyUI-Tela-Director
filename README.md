@@ -2,7 +2,7 @@
 
 在 ComfyUI 里用一条分镜时间轴制作有声短片。每个镜头可以单独生成、续拍、重拍和选版，满意后再拼成整集。生成与续拍使用原版 **ComfyUI-Mie-Tela Segment Sampler**，无需 Fox22，也无需修改上游插件。
 
-[安装](#安装) · [跑通晨港示例](#跑通晨港示例) · [制作自己的短片](#制作自己的短片) · [重拍与选版](#重拍与选版) · [重新处理接缝](#重新处理接缝) · [高清放大与模型下载](#relayvsr-高清放大) · [清理画面缓存](#清理画面缓存) · [常见问题](#常见问题) · [完整中文手册](V4导演台使用手册.md)
+[安装](#安装) · [跑通晨港示例](#跑通晨港示例) · [制作自己的短片](#制作自己的短片) · [进阶控图与续拍选项](#进阶控图与续拍选项) · [多人局部修脸 FaceFix](#多人局部修脸-facefix) · [重拍与选版](#重拍与选版) · [重新处理接缝](#重新处理接缝) · [高清放大与模型下载](#relayvsr-高清放大) · [清理画面缓存](#清理画面缓存) · [常见问题](#常见问题) · [完整中文手册](V4导演台使用手册.md)
 
 ![晨港导演台，时间轴下方是当前镜的拍法、素材和提示词](docs/images/desk.png)
 
@@ -13,11 +13,13 @@
 | 想做什么 | 在导演台中怎么做 |
 | --- | --- |
 | 编排分镜 | 在时间轴选镜，新增、复制或调整顺序，查看每镜起止时间和帧数 |
-| 保持角色和声音一致 | 在「故事设置与共用素材」配置参考图、音色和公共提示词，按镜头继承或覆盖 |
-| 控制画面衔接 | 独立镜头重新构图，首尾帧指定起点和终点，续拍继承来源镜头最后 22 帧的音画历史 |
+| 保持角色和声音一致 | 在「故事设置与共用素材」配置参考图、音色、公共提示词与 **RefMod 角色包**，按镜头继承或覆盖 |
+| 精细控制每张参考图 | 右键或点卡片 `⋯` 设置 **仅氛围（Prompt Only）** 与单图尺寸（`auto` / `max` / `1.0 MP` / `0.5 MP`），图片左上角悬浮角标直观显示 |
+| 控制画面衔接 | 独立镜头重新构图，首尾帧指定起点和终点，续拍支持 **音画同续 / 只续画面（断尾音）/ 只续声音（切新机位）** 及 **防漂移锚定** |
+| 多人局部修脸（非破坏） | 成片库打开 FaceFix，支持 **H3 视频重绘**（带参考图自动裁大头照）与 **极速复原**（GFPGAN / CodeFormer），可选 `1×` 新版或 `2×` 高清修脸 |
 | 接着已有视频拍 | 在「选版、接缝与外部 MP4 续拍」导入视频，再指定来源镜头和版本 |
-| 局部返工 | 只重拍当前镜或勾选镜头，保留多个版本，锁定满意的镜头 |
-| 整集出片 | 预览执行计划，按依赖生成待拍镜头，按时间轴拼接，在成片库回看 |
+| 局部返工与快捷操作 | 只重拍当前镜或勾选镜头，`Alt + ←/→` 切镜，`🎲` 随机种子，版本对比自动区分「修脸版 / 接缝版」 |
+| 整集出片 | 预览执行计划，按依赖生成待拍镜头，按时间轴拼接（高清拼接自动复用 2× 修脸版），在双栏成片库切换 `1× / 2×` 回看 |
 
 ## 安装
 
@@ -26,7 +28,7 @@
 | 组件 | 用途与检查方法 |
 | --- | --- |
 | [ComfyUI](https://github.com/Comfy-Org/ComfyUI) | 使用支持 MiniMax H3 的环境。保留配套的 PyTorch、torchaudio、NumPy、safetensors 和 aiohttp |
-| [ComfyUI-Mie-Tela](https://github.com/MieMieeeee/ComfyUI-Mie-Tela/blob/main/README_CN.md) | 提供 Tela Add LoRA、Segment Sampler 和运行时管理。导演台当前适配组合为插件 0.19.1（`e831ffc`）和 Tela v0.5.20 |
+| [ComfyUI-Mie-Tela](https://github.com/MieMieeeee/ComfyUI-Mie-Tela/blob/main/README_CN.md) | 提供 Tela Add LoRA、Segment Sampler、H3 Canvas 和运行时管理。导演台当前适配组合为插件 **0.26.1** 和推荐运行时 **Tela v0.5.25**（32 GB 内存 Windows 环境暂不建议升至 `v0.5.26`） |
 | OpenCV | 用于续拍画面处理。在运行 ComfyUI 的 Python 环境执行 `python -c "import cv2"` |
 | [FFmpeg](https://ffmpeg.org/download.html) | 用于视频读写和拼接。将可执行文件所在目录加入 PATH，在启动 ComfyUI 的终端执行 `ffmpeg -version` |
 
@@ -57,6 +59,10 @@ git clone https://github.com/Luoxiaofei/ComfyUI-Tela-Director.git
 | #3 `text_encoder` | 配套文本编码器 | `text_encoders/` |
 | #3 `video_vae` | 支持在 ComfyUI 中编码和解码的视频 VAE | `vae/` |
 | #3 `audio_vae` | 配套音频 VAE | `vae/` |
+| #3 `plato_key`（可选） | 跨尺寸文本编码器桥接权重（如 `qwen3vl_8b_to_h3_32b_ridge.safetensors`），未用时保持 `none` | 文本编码器/桥接目录 |
+| #1 RefMod 角色包（可选） | 固定主角的打包参考文件（`.safetensors`） | `refmods/` |
+| FaceFix 人脸检测（可选） | `face_yolov8n.pt` 或 `face_yolov8m.pt`（CPU 运行，0 显存占用） | `ultralytics/bbox/` |
+| FaceFix 极速复原（可选） | `GFPGANv1.4.pth`、`RestoreFormer.pth` 或 `codeformer.onnx`（复用内置 `spandrel` / `onnxruntime`，无需额外 `pip`） | `facerestore_models/` |
 
 ## 跑通晨港示例
 
@@ -113,6 +119,51 @@ git clone https://github.com/Luoxiaofei/ComfyUI-Tela-Director.git
 | 只生成勾选部分 | #1 勾选镜头 → #3「生成勾选镜头」→ 顶部运行 |
 | 用已有版本拼整集 | #1「拼接成片 ▾」→「原尺寸拼接」或「高清拼接 · RelayVSR 2×」→ 核对版本后确认提交 |
 | 只看某段剪辑 | #1 勾选镜头 → #3「只拼接勾选版本」→ 顶部运行 |
+
+## 进阶控图与续拍选项
+
+配合 **ComfyUI-Mie-Tela 0.26.1**，导演台在保留极简 4 节点画布与 22 帧 Latent 续拍优势的前提下，新增以下按需开关（全部向下兼容旧 `schema: 1` 清单）：
+
+### 1. `#3` 执行节点可选插槽与参数
+- **`options`（可选输入）**：可串联 Mie-Tela 的 `MIE_TELA_OPTIONS` 参数节点链（自动透传给采样器，并纳入执行预览）。
+- **`plato_key`**：搭配 8B 文本编码器桥接 32B 模型时选择对应权重，默认 `none`。
+- **`spectral_boost`**：开启频谱增强以提升首镜锐度与质感；**续拍镜头会自动跳过**以保持接缝连续。
+- **`batch_residency`**：批量生成时按策略常驻调度模型，减少反复加载开销。
+
+### 2. 续拍模式与防漂移锚定（`continue` 镜头）
+选中续拍镜头后，在配方栏展开的来源网格中按需调整：
+
+| 选项 | 清单字段 | 作用与建议 |
+| --- | --- | --- |
+| 音画同续（默认） |省略 `continuation_mode` 或设为 `"audio_video"` | 完整继承来源镜末 22 帧画面与音频，同场景连续对话首选 |
+| 只续画面 · 断尾音 | `"continuation_mode": "video_only"` | 切断上段尾音防串音，接缝音频自动做 **160 ms** 平滑淡化 |
+| 只续声音 · 切新机位 | `"continuation_mode": "audio_only"` | 保留声音延续感，跳过视觉接缝混合（适合切镜不切声） |
+| 防漂移锚定 | `"drift_anchor": true, "drift_strength": 0.25`（或 `0.35`） | 长续拍链锚定首镜防发灰、防对比度漂移；`audio_only` 下自动关闭 |
+
+### 3. 单张参考图精细控制（`Prompt Only` & 尺寸）
+在参考图片卡片上 **右键或点击 `⋯`**，即可针对单张图设置（左上角会显示悬浮胶囊角标）：
+- **仅氛围（`Prompt Only`）**：该图只作为风格/氛围语义参考，减少硬性构图复刻。
+- **单图尺寸**：`auto`（默认）/ `max`（原图高精）/ `1.0 MP` / `0.5 MP`（省显存，适合环境底图）。
+
+### 4. 共用 RefMod 角色包
+展开「故事设置与共用素材 → 共用 RefMod 角色包」，点击 **「＋添加 RefMod」** 从弹窗列表中点选挂载 `.safetensors` 文件，支持单独设置强度（`0–1`）与副本数（`1–10`），对首镜与续拍均生效。
+
+## 多人局部修脸 FaceFix
+
+在「成片库」选中任意完整镜头版本（建议**始终基于原始版本**如 `v0001` 修脸，避免叠修失真），点击播放器上方的 **「局部修脸 FaceFix…」**。弹窗会自动用 **CPU YOLO**（0 显存占用）扫描并给出带彩色编号的人脸预览图，可自由勾选单人或多人顺序修复。
+
+### 两种修脸引擎
+
+| 引擎 | 底层依赖 | 适用场景与特点 |
+| --- | --- | --- |
+| **H3 视频重绘（默认）** | Mie-Tela `H3 Canvas` + `Ref2VA` | **中景/近景（原脸 `≥ 60 px`）首选**。支持绑定人物定妆照引导五官（半身照自动用 CPU YOLO 裁成头肩大头照）；**自适应 `facefix_megapixels`** 按人脸大小自动封顶内部放大倍率，防止远景过放大花脸；四档强度 `0.30 / 0.40 / 0.50 / 0.65` |
+| **极速复原** | 内置 `spandrel` / `onnxruntime`（无需额外 `pip`） | 放入 `GFPGANv1.4.pth`、`RestoreFormer.pth` 或 `codeformer.onnx` 到 `models/facerestore_models/` 即可使用。逐帧复原 + **55% 局部均值光影匹配** + 平滑椭圆羽化，单镜仅需数秒至十几秒，不读取人物参考图，强度 `0.50 / 0.75 / 0.90` |
+
+### 两种分辨率模式（均不破坏原母版与原音轨）
+- **`1× 原画`**：在原分辨率修脸，另存为新版本 `vXXXX`（标记为 **「修脸版」**，自动选版与批量复用会跳过，需手动采用；版本对比中已正确区分「修脸版」与「接缝版」）。
+- **`2× 高清`**：先自动执行 RelayVSR 2× 并保留干净底片 **`shot_2x_base.mp4`**，再在高清画布上逐人修脸并写入 `shot_2x.mp4` 及 **`shot_2x_facefix.json`**。后续执行 **「高清拼接 · RelayVSR 2×」** 时会自动复用该 2× 修脸成片！
+
+> **实战建议**：中近景用 **H3 视频重绘**（带参考图）保演员神态与五官一致性；极远景全身人（原脸 `< 35 px`）已接近所有超分/修脸模型的物理信息下限，即使 RelayVSR 2× 本身也可能产生暗斑，建议远景仅作空间交代、尽量避免硬抠脸。
 
 ## 重拍与选版
 
@@ -207,7 +258,7 @@ Linux 可填写 `/data/ComfyUI/models`。此配置仅用于本机，已加入 Gi
 
 **勾选技巧**　整张卡片都可以点击，绿色对勾表示已选。「当前」表示正在编辑的镜头。先点第一镜，按住 Shift 点最后一镜可连续选择，也可以反选、全选或清空。点「完成」「收起勾选」或按 Esc 收起，已选范围会保留。
 
-**注意范围**　菜单中前两项都拼整集，只有「勾选镜头分别放大 2×」按勾选范围逐镜导出。整集高清拼接也可通过 #3 的「高清拼接已有版本（RelayVSR 2×）」执行。它从母版重新处理，单镜高清文件不会代替整集的输入。
+**注意范围**　菜单中前两项都拼整集，只有「勾选镜头分别放大 2×」按勾选范围逐镜导出。整集高清拼接也可通过 #3 的「高清拼接已有版本（RelayVSR 2×）」执行。若某版本已通过 **2× 高清 FaceFix**（存在合法 `shot_2x.mp4` 与 `shot_2x_facefix.json`），整集高清拼接会**自动复用**该修脸版；普通未修脸版本仍从母版重新超分处理。
 
 ![批量确认页显示 S01 已有高清会跳过，仅需放大 S02](docs/images/batch-hd.png)
 
@@ -234,10 +285,13 @@ Linux 可填写 `/data/ComfyUI/models`。此配置仅用于本机，已加入 Gi
 
 ```text
 ComfyUI/output/Tela_Director/<project>/
-├── shots/<镜号>/vXXXX/shot.mp4       单镜预览
-├── shots/<镜号>/vXXXX/take.json      帧数与来源版本
-├── edits/episode_*/episode.mp4       整集成片
-└── edits/episode_*/edit.json         时间轴与选版记录
+├── shots/<镜号>/vXXXX/shot.mp4             单镜原尺寸预览
+├── shots/<镜号>/vXXXX/shot_2x.mp4          单镜高清 2× 或 2× 修脸成片
+├── shots/<镜号>/vXXXX/shot_2x_base.mp4     2× 修脸前的干净 RelayVSR 底片
+├── shots/<镜号>/vXXXX/shot_2x_facefix.json 2× 修脸元数据（整集高清拼接自动复用依据）
+├── shots/<镜号>/vXXXX/take.json            帧数、操作类型与来源版本
+├── edits/episode_*/episode.mp4             整集成片
+└── edits/episode_*/edit.json               时间轴与选版记录
 ```
 
 配置了自定义输出目录时，从实际输出目录查找 `Tela_Director`。保留 `frames.npy`、`audio.npy`、`av.safetensors`、接缝文件与元数据。新镜优先使用保存的原始音画数据续拍，旧版或导入镜头可从母版末尾重建历史。
@@ -253,9 +307,13 @@ ComfyUI/output/Tela_Director/<project>/
 | 检查通过，生成时却找不到 FFmpeg | 检查清单阶段不调用 FFmpeg。确认启动 ComfyUI 的进程能找到 `ffmpeg`，修改 PATH 后重新启动 |
 | 续拍提示来源不可用 | 确认来源版本已经生成或导入，帧数至少 22，分辨率与 #3 一致，且没有循环引用 |
 | 清理画面缓存提示 405 | 确认前后端来自同一版导演台。更新后重启 ComfyUI 服务，再强制刷新浏览器。若仍报错，请直接通过本机地址访问并检查代理是否限制请求方法 |
+| FaceFix 弹窗提示缺少模型 | 人脸检测模型放 `models/ultralytics/bbox/`（`face_yolov8n.pt` / `face_yolov8m.pt`）；极速复原模型放 `models/facerestore_models/`（`GFPGANv1.4.pth` / `RestoreFormer.pth` / `codeformer.onnx`），放好后重开弹窗即可 |
+| 8 GB 显存下 `RelayVSR → H3` 报 OOM | 已内置 ComfyUI 0.50 `aimdo` 显存池深度释放与 CPU YOLO 检测；如仍紧缺，关闭占用显存的后台程序或在 `#3` 保持 `batch_residency` 关闭并先释放模型 |
 | 高清放大找不到节点或模型 | 缺少 RelayVSRConditioning 或 VSRDecode 时更新 ComfyUI 并重启。找不到权重时按[模型目录示例](#relayvsr-高清放大)核对文件名、大小写和共享模型路径 |
 | 显存不足 | 先用较小的统一画幅试拍一镜。修改尺寸后，从该尺寸的来源镜重新开始续拍 |
 
-当前使用 Pika 六步、Spark，每次采样后释放模型。8 GiB 及以下显卡默认预算为普通镜头 4800 MB、续拍 3500 MB，较大显卡使用官方自动预算。实际占用随画幅和参考条件变化。
+当前使用 Pika 六步、Spark，每次采样后释放模型。**8 GiB 及以下显卡**自动关闭跨镜 `vae_cache`、在采样前/解码后/RelayVSR 后深度释放显存池并动态安全下调预算（默认上限普通镜头 4800 MB、续拍 3500 MB），较大显卡使用官方自动预算。实际占用随画幅和参考条件变化。
+
+**快捷操作提示**：时间轴非弹窗状态下可用 **`Alt + ← / →`** 快速切换上一镜/下一镜；种子输入框旁点击 **`🎲`** 可一键随机种子；成片库右上角提供 **`1× 原画 | 2× 高清`** 分段切换按钮。
 
 更多清单字段和可复制的两镜 JSON 见[中文使用手册](V4导演台使用手册.md)。本插件提供本地媒体导入和项目写入接口，请在可信网络环境使用。
