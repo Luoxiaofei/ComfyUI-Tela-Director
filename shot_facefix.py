@@ -91,7 +91,7 @@ def load_detector(model_name):
 def _detect_frame(frame_np, detector, confidence=0.35, detect_size=960, min_face=18):
     h, w = frame_np.shape[:2]
     scale = min(1.0, detect_size / max(h, w))
-    t = torch.from_numpy(frame_np).float().div_(255.0)
+    t = torch.from_numpy(frame_np.copy()).float().div_(255.0)
     if scale < 1.0:
         sh, sw = max(1, round(h * scale)), max(1, round(w * scale))
         small = F.interpolate(t[None].movedim(-1, 1), size=(sh, sw), mode="area").movedim(1, -1)
@@ -548,7 +548,7 @@ def run_facefix(data, report):
         elif torch.cuda.is_available() and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 12 * 1024**3:
             opts["custom_vram_budget"] = "8gb"
 
-        repaired = reg["MieTelaRef2VASamplerV2"].execute(
+        sampler_out = reg["MieTelaRef2VASamplerV2"].execute(
             model=model,
             prompt=prompt,
             start_from="empty latent",
@@ -559,7 +559,12 @@ def run_facefix(data, report):
             references=refs,
             options=opts,
             audio_mode="none",
-        ).args[0].detach().cpu()
+        ).args
+        repaired = sampler_out[2]
+        if not isinstance(repaired, torch.Tensor):
+            msg = getattr(repaired, "message", None) or f"采样器未返回修脸画面（{type(repaired).__name__}）。"
+            raise RuntimeError(msg)
+        repaired = repaired.detach().cpu()
 
         if tuple(repaired.shape) != (n, h, w, 3):
             raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, h, w, 3)}")
