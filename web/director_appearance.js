@@ -332,6 +332,7 @@ export const deskTheme=`
 .desk .quick-task progress{width:min(12em,32%);height:6px;accent-color:var(--accent)}
 
 .desk .track{
+  position:relative;
   display:flex;
   overflow-x:auto;
   gap:4px;
@@ -812,9 +813,9 @@ export const deskTheme=`
   caret-color:#eef2f8;
   outline:none;
   width:100%;
-  height:clamp(210px,36cqh,850px);
-  min-height:140px;
 }
+.desk .desk-writing .syntax-shell textarea{height:clamp(210px,36cqh,850px);min-height:140px}
+.desk .shared-panel .syntax-shell textarea{min-height:92px;height:auto}
 .desk .syntax-shell textarea::selection{background:#2dd4bf44;color:transparent}
 .desk .syntax-backdrop{pointer-events:none;position:absolute;inset:0;overflow:hidden;color:#e1e8f4}
 .desk .tok-picture,.desk .token-bar button[data-kind="picture"]{color:#7dd3fc}
@@ -860,7 +861,6 @@ export const deskTheme=`
 }
 .desk .join-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0;font-size:.86em}
 .desk .join-warning{color:var(--warn)}
-.desk .track .timeline-join{border-top-width:1px}
 
 /* Shared dialogs */
 .desk dialog::backdrop{background:rgba(4,7,12,.76);backdrop-filter:blur(2px)}

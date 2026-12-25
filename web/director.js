@@ -98,14 +98,16 @@ function mount(node){
     shadow.addEventListener("keydown",e=>{
         if(!e.altKey||e.ctrlKey||e.metaKey||!["ArrowLeft","ArrowRight"].includes(e.key))return;
         if(article.querySelector("dialog[open]"))return;
-        const m=read();
-        if(!m?.shots?.length)return;
-        const idx=m.shots.findIndex(x=>x.id===m.active);
-        if(idx<0)return;
-        const next=idx+(e.key==="ArrowRight"?1:-1);
-        if(next<0||next>=m.shots.length)return;
-        e.preventDefault();e.stopPropagation();
-        m.active=m.shots[next].id;write(m);draw();
+        try{
+            const m=read();
+            if(!m?.shots?.length)return;
+            const idx=m.shots.findIndex(x=>x.id===m.active);
+            if(idx<0)return;
+            const next=idx+(e.key==="ArrowRight"?1:-1);
+            if(next<0||next>=m.shots.length)return;
+            e.preventDefault();e.stopPropagation();
+            m.active=m.shots[next].id;write(m);draw();
+        }catch{}
     });
     const style=el("style");
     style.textContent=`
