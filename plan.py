@@ -10,6 +10,8 @@ PENDING = "生成待拍镜头"
 PICK_RENDER = "生成勾选镜头"
 PICK_EDIT = "只拼接勾选版本"
 MODES = ("keyframes", "continue", "cut")
+CONTINUATION_MODES = ("audio_video", "video_only", "audio_only")
+PICTURE_SIZE_MODES = ("auto", "max", "custom")
 
 
 def identifier(s):
@@ -51,6 +53,54 @@ def check_join(options, label, *, partial=False):
             raise ValueError(f"{label}：无效的 {k}。")
 
 
+def check_picture_options(options, label):
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise ValueError(f"{label}：picture_options 需要字典格式。")
+    cleaned = {}
+    for key, slot in options.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(slot, dict):
+            raise ValueError(f"{label}：无效的参考图设置项 {key!r}。")
+        prompt_only = slot.get("prompt_only", False)
+        size_mode = slot.get("size_mode", "auto")
+        megapixels = slot.get("megapixels", 1.0)
+        if type(prompt_only) is not bool:
+            raise ValueError(f"{label}：{key} 的 prompt_only 需要布尔值。")
+        if size_mode not in PICTURE_SIZE_MODES:
+            raise ValueError(f"{label}：{key} 的 size_mode 必须为 auto、max 或 custom。")
+        if size_mode == "custom":
+            if type(megapixels) not in (int, float) or not math.isfinite(megapixels) or not (0.01 <= megapixels <= 16):
+                raise ValueError(f"{label}：{key} 的 megapixels 须在 0.01 到 16 之间。")
+        if prompt_only or size_mode != "auto":
+            entry = {"prompt_only": prompt_only, "size_mode": size_mode}
+            if size_mode == "custom":
+                entry["megapixels"] = float(megapixels)
+            cleaned[key] = entry
+    return cleaned
+
+
+def check_refmods(items, label):
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ValueError(f"{label}：refmods 需要列表格式。")
+    cleaned = []
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict) or not isinstance(item.get("refmod"), str) or not item["refmod"].strip():
+            raise ValueError(f"{label}：第 {idx} 个 RefMod 缺少文件名。")
+        strength = item.get("strength", 1.0)
+        copies = item.get("copies", 1)
+        if type(strength) not in (int, float) or not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
+            raise ValueError(f"{label}：RefMod 强度须在 0 到 1 之间。")
+        if type(copies) is not int or not (1 <= copies <= 10):
+            raise ValueError(f"{label}：RefMod 副本数须为 1 到 10 的整数。")
+        if item["refmod"] == "none" or strength == 0:
+            continue
+        cleaned.append({"refmod": item["refmod"], "strength": float(strength), "copies": copies})
+    return cleaned
+
+
 def parse(text):
     spec=json.loads(text)
     if not isinstance(spec,dict) or spec.get("schema")!=1:
@@ -61,6 +111,10 @@ def parse(text):
         raise ValueError("至少添加一镜。")
     shared=spec.get("shared",{})
     for key in ("pictures","voices"):paths(shared.get(key,[]),key)
+    if shared.get("picture_options") is not None:
+        check_picture_options(shared.get("picture_options"),"共用素材")
+    if shared.get("refmods") is not None:
+        check_refmods(shared.get("refmods"),"共用素材")
     ids=set()
     for s in shots:
         i=identifier(s["id"])
@@ -77,8 +131,21 @@ def parse(text):
             identifier(s.get("source"))
             v=s.get("source_version","selected")
             if v!="selected":integer(v,"来源版本")
+            cm=s.get("continuation_mode","audio_video")
+            if cm not in CONTINUATION_MODES:
+                raise ValueError(f"{i}：未知续拍声音模式 {cm!r}。")
+            if s.get("drift_anchor") is not None and type(s["drift_anchor"]) is not bool:
+                raise ValueError(f"{i}：drift_anchor 需要布尔值。")
+            if s.get("drift_strength") is not None:
+                ds=s["drift_strength"]
+                if type(ds) not in (int,float) or not math.isfinite(ds) or not (0.0<=ds<=1.0):
+                    raise ValueError(f"{i}：drift_strength 须在 0 到 1 之间。")
         for key in ("pictures","voices"):
             if s.get(key) is not None:paths(s[key],key)
+        if s.get("picture_options") is not None:
+            check_picture_options(s.get("picture_options"),i)
+        if s.get("refmods") is not None:
+            check_refmods(s.get("refmods"),i)
     return spec
 
 
@@ -116,6 +183,23 @@ def assets(spec,s):
         if not 1<=int(num)<={"picture":len(pics),"audio":len(voices),"video":0}[kind.lower()]:
             raise ValueError(f"{s['id']}：提示词引用不存在的 <{kind} {num}>。")
     return pics,voices
+
+
+def shot_picture_options(spec, s):
+    merged = {}
+    shared = (spec.get("shared") or {}).get("picture_options")
+    if shared:
+        merged.update(check_picture_options(shared, "共用素材"))
+    local = s.get("picture_options")
+    if local:
+        merged.update(check_picture_options(local, s["id"]))
+    return merged
+
+
+def shot_refmods(spec, s):
+    if s.get("refmods") is not None:
+        return check_refmods(s["refmods"], s["id"])
+    return check_refmods((spec.get("shared") or {}).get("refmods"), "共用素材")
 
 
 def selected_shots(spec):

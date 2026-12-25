@@ -189,7 +189,13 @@ export function cardPanel(parent,{doc,shot,commit}) {
             const change=(op,value)=>{if(!path && value && count(key)>=(isImage?9:3))throw Error("素材数量已达上限。");return mutate((m,s)=>cardChange(m,s,slot,i,op,value));};
             const name=path?.split(/[\\/]/).pop()||"";
             const foot=el("div");foot.className="slot-foot";
-            const tag=el("strong",label.replace(/[<>]/g,""));tag.title=name;foot.append(tag);
+            const picOpt=(isImage&&slot==="pictures"&&path)?((shot?.picture_options?.[path])||(doc.shared?.picture_options?.[path])||null):null;
+            const badges=[];
+            if(picOpt?.prompt_only)badges.push("仅氛围");
+            if(picOpt?.size_mode==="max")badges.push("高精");
+            else if(picOpt?.size_mode==="custom"&&picOpt.megapixels)badges.push(picOpt.megapixels+"MP");
+            const tagText=label.replace(/[<>]/g,"")+(badges.length?" · "+badges.join("/"):"");
+            const tag=el("strong",tagText);tag.title=name+(badges.length?" ("+badges.join(", ")+")":"");foot.append(tag);
             if(path){
                 const media=el(isImage?"img":"audio");media.title=path;
                 if(isImage){
@@ -227,6 +233,30 @@ export function cardPanel(parent,{doc,shot,commit}) {
                 d.append(el("strong",name));
                 const action=(text,fn)=>btn(d,text,()=>{d.hidePopover();return fn();});
                 action("更换素材…",browse);
+                if(isImage&&slot==="pictures"){
+                    const setPicOpt=patch=>mutate((m,s)=>{
+                        const target=s||m.shared;
+                        target.picture_options??={};
+                        const prev=target.picture_options[path]||(s?m.shared?.picture_options?.[path]:null)||{prompt_only:false,size_mode:"auto"};
+                        const next={...prev,...patch};
+                        if(!next.prompt_only&&(next.size_mode||"auto")==="auto"){
+                            delete target.picture_options[path];
+                            if(!Object.keys(target.picture_options).length)delete target.picture_options;
+                        }else target.picture_options[path]=next;
+                    });
+                    action(picOpt?.prompt_only?"取消「仅氛围 Prompt Only」":"设为「仅氛围 Prompt Only」",
+                        ()=>setPicOpt({prompt_only:!picOpt?.prompt_only}));
+                    const curSize=picOpt?.size_mode==="max"?"max":picOpt?.size_mode==="custom"?String(picOpt.megapixels):"auto";
+                    for(const [val,title,patch] of [
+                        ["auto","尺寸：自动（默认）",{size_mode:"auto",megapixels:undefined}],
+                        ["max","尺寸：原图高精 (max)",{size_mode:"max",megapixels:undefined}],
+                        ["1","尺寸：1.0 MP",{size_mode:"custom",megapixels:1.0}],
+                        ["0.5","尺寸：0.5 MP（省显存）",{size_mode:"custom",megapixels:0.5}],
+                    ]){
+                        if(val===curSize)continue;
+                        action(title,()=>setPicOpt(patch));
+                    }
+                }
                 if(isImage&&shot){
                     for(const [role,title] of [["opening","设为首帧"],["ending","设为尾帧"],["pictures","改为普通参考图"]]){
                         if(role===slot||(role==="opening"&&shot.mode==="continue"))continue;

@@ -7,7 +7,7 @@ function element(tag,text){
     return node;
 }
 
-export async function openFilms(host,project,current,exportShot){
+export async function openFilms(host,project,current,exportShot,facefixShot){
     const dialog=element("dialog"),head=element("header"),title=element("h2","成片库");
     dialog.className="director-review film-library";
     dialog.setAttribute("aria-label","成片库");
@@ -24,6 +24,71 @@ export async function openFilms(host,project,current,exportShot){
     const heading=element("strong"), timeline=element("p");
     const hd=element("button","高清放大 2×");
     hd.type="button";hd.hidden=true;tools.append(hd);
+    const ff=element("button","局部修脸 FaceFix…");
+    ff.type="button";ff.hidden=true;tools.append(ff);
+    async function openFaceFixModal(item){
+        const version=Number(item.label.slice(1));
+        if(!version)return;
+        const modal=element("dialog");modal.className="director-review";
+        const mh=element("header"),mt=element("h2",`局部修脸 FaceFix · ${item.shot} ${item.label}`);
+        const mc=element("button","取消");mc.type="button";mc.onclick=()=>modal.close();
+        mh.append(mt,mc);
+        const form=element("div");form.style.cssText="display:grid;gap:10px;padding:12px 0;";
+        const msg=element("small","正在读取检测模型与本镜参考图…");
+        form.append(msg);
+        modal.append(mh,form);article.append(modal);
+        modal.onclose=()=>modal.remove();
+        modal.showModal();
+        try{
+            const [catRes,planRes]=await Promise.all([
+                api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"}),
+                api.fetchApi("/tela-director/facefix-plan",{method:"POST",headers:{"Content-Type":"application/json"},
+                    body:JSON.stringify({project,shot:item.shot,version})}),
+            ]);
+            if(!planRes.ok)throw Error(await planRes.text());
+            const catalog=catRes.ok?await catRes.json():{yolo_models:[]};
+            const plan=await planRes.json();
+            form.replaceChildren();
+            const addRow=(labelText,ctrl)=>{
+                const wrap=element("label");wrap.style.cssText="display:grid;gap:4px;";
+                wrap.append(element("span",labelText),ctrl);form.append(wrap);
+            };
+            const denoiseSel=element("select");
+            for(const [v,t] of [["0.3","0.30 · 微修保表情（1步，推荐原画清晰化）"],["0.5","0.50 · 人物参考矫正五官（2步）"],["0.4","0.40 · 中等修脸"],["0.65","0.65 · 强重绘（3步，表情可能微变）"]]){
+                const o=element("option",t);o.value=v;denoiseSel.append(o);
+            }
+            addRow("重绘强度（Canvas Denoise）",denoiseSel);
+            const portSel=element("select");
+            portSel.append(Object.assign(element("option","不带人物图（仅自然清晰化）"),{value:""}));
+            for(const p of (plan.pictures||[])){
+                portSel.append(Object.assign(element("option",p),{value:p}));
+            }
+            addRow("引导人物参考图（Portrait FaceFix，可选）",portSel);
+            const detSel=element("select");
+            for(const m of (catalog.yolo_models||[plan.detector_model]).filter(Boolean)){
+                detSel.append(Object.assign(element("option",m),{value:m}));
+            }
+            if(plan.detector_model)detSel.value=plan.detector_model;
+            addRow("人脸检测模型（models/ultralytics/bbox/）",detSel);
+            const hint=element("small",`目标版本：${item.shot} ${item.label}（${plan.size}，${plan.frames} 帧）。修脸后将保存为新「修脸版」，保留原音轨、接缝与母版，不覆盖原版本。`);
+            form.append(hint);
+            const foot=element("nav");foot.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;";
+            const go=element("button","确认提交修脸");go.type="button";
+            go.onclick=async()=>{
+                go.disabled=true;
+                try{
+                    await facefixShot(item.shot,version,{
+                        denoise:Number(denoiseSel.value),
+                        portrait:portSel.value,
+                        detector_model:detSel.value,
+                        facefix_megapixels:1.25,
+                    });
+                    modal.close();dialog.close();
+                }catch(err){go.disabled=false;alert(err.message);}
+            };
+            foot.append(go);form.append(foot);
+        }catch(err){msg.textContent=err.message;}
+    }
     let selectedPath;
     const ready=()=>{status.textContent="";};
     video.oncanplay=video.onplaying=ready;
@@ -44,7 +109,7 @@ export async function openFilms(host,project,current,exportShot){
             const option=element("option",label);option.value=value;filter.append(option);
         }
         function render(){
-            list.replaceChildren();hd.hidden=true;
+            list.replaceChildren();hd.hidden=true;ff.hidden=true;
             const visible=items.filter(item=>!filter.value||(filter.value==="edits"?!item.shot:item.shot===filter.value));
             if(!visible.length){
                 video.pause();video.removeAttribute("src");video.load();selectedPath=null;
@@ -56,13 +121,15 @@ export async function openFilms(host,project,current,exportShot){
                 b.type="button";b.setAttribute("aria-pressed","false");
                 if(item.hd)b.append(element("small","已有高清 2×"));
                 if(item.preview)b.append(element("small","仅预览 · 无完整母版"));
-                if(item.derived)b.append(element("small","接缝版 · 来自 "+item.derived));
+                if(item.derived)b.append(element("small",(item.operation==="facefix"?"修脸版 · 来自 ":"接缝版 · 来自 ")+item.derived));
                 if(item.seconds!=null)b.append(element("small",(item.derived?"处理耗时 ":"生成耗时 ")+item.seconds.toFixed(1)+" 秒"));
                 b.append(element("small",time+(item.frames?" · "+(item.frames/24).toFixed(2)+" 秒":"")));
                 b.onclick=()=>{
                     for(const row of list.children)row.setAttribute("aria-pressed",String(row===b));
                     heading.textContent=label;
                     hd.hidden=!item.shot||(!item.hd&&item.preview);
+                    ff.hidden=!facefixShot||!item.shot||item.preview;
+                    ff.onclick=()=>openFaceFixModal(item);
                     hd.textContent=item.hd?"播放高清 2×":"高清放大 2×";
                     hd.onclick=()=>{
                         if(!item.hd){

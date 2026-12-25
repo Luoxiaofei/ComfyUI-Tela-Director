@@ -19,13 +19,57 @@ from comfy.utils import ProgressBar
 
 from . import media, review
 from .segment import ENGINE, render, runtime_key, runtime_options, sampler
-from .plan import ACTIONS, FULL, SINGLE, ASSEMBLE, CHECK, PENDING, PICK_RENDER, PICK_EDIT, edit_shots, assets, geometry, identifier, input_path, parse, render_order
+from .plan import (ACTIONS, FULL, SINGLE, ASSEMBLE, CHECK, PENDING, PICK_RENDER, PICK_EDIT,
+                   edit_shots, assets, geometry, identifier, input_path, parse, render_order,
+                   shot_picture_options, shot_refmods)
 
 from . import maintenance
 
 LOG=logging.getLogger(__name__)
 CATEGORY="Tela/导演台"
 WEB_DIRECTORY="./web"
+
+
+def _scan_model_subdir(folder_name, exts=(".safetensors",)):
+    root = Path(folder_paths.models_dir) / folder_name
+    if not root.is_dir():
+        return []
+    return sorted(
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in exts
+    )
+
+
+def plato_key_list():
+    return _scan_model_subdir("plato_keys", (".safetensors", ".pt", ".bin"))
+
+
+def refmod_list():
+    return _scan_model_subdir("refmods", (".safetensors",))
+
+
+def _resolve_model_subdir_file(folder_name, name):
+    root = (Path(folder_paths.models_dir) / folder_name).resolve()
+    target = (root / name.replace("\\", "/")).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise ValueError(f"找不到模型文件：models/{folder_name}/{name}")
+    return target
+
+
+def _freeze_value(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _freeze_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_freeze_value(v) for v in value]
+    source = getattr(value, "source", None)
+    if source is not None and hasattr(value, "strength"):
+        return dict(source=str(source), strength=getattr(value, "strength", 1.0), copies=getattr(value, "copies", 1))
+    return str(value)
 
 
 def save_json(path,value):
@@ -54,9 +98,9 @@ def complete(path):
 
 
 def latest_generated(versions):
-    # Refinished versions are opt-in, even when a manifest uses take=0.
+    # Refinished and facefix versions are opt-in, even when a manifest uses take=0.
     return next((v for v in sorted(versions,reverse=True)
-                 if info(versions[v]).get("operation")!="refinish"),0)
+                 if info(versions[v]).get("operation") not in ("refinish","facefix")),0)
 
 
 def existing(db,i,v):
@@ -129,7 +173,34 @@ def effective(s, settings):
     return {**settings, **s.get("overrides",{})} if s["mode"]=="continue" else settings
 
 
-def signature(s,pics,voices,settings,parent):
+def chain_anchor_of(parent, db):
+    if parent is None:
+        return None
+    cur = parent
+    seen = set()
+    for _ in range(100):
+        key = (cur.parent.name, cur.name)
+        if key in seen:
+            break
+        seen.add(key)
+        try:
+            meta = info(cur)
+        except (OSError, ValueError):
+            break
+        prev_ref = meta.get("parent")
+        if not prev_ref or len(prev_ref) != 2:
+            break
+        pid, pver = prev_ref
+        if not isinstance(pver, str) or not pver.startswith("v") or not pver[1:].isdigit():
+            break
+        nxt = db.get(pid, {}).get(int(pver[1:]))
+        if nxt is None or not (nxt / "av.safetensors").is_file():
+            break
+        cur = nxt
+    return cur
+
+
+def signature(s,pics,voices,settings,parent,*,spec=None,anchor_parent=None):
     settings=effective(s,settings)
     root=Path(folder_paths.get_input_directory())
     def stamp(p):
@@ -138,12 +209,36 @@ def signature(s,pics,voices,settings,parent):
     model_stamps=[]
     for key,category in (("checkpoint","diffusion_models"),("text_encoder","text_encoders"),("video_vae","vae"),("audio_vae","vae")):
         model_stamps.append(stamp(Path(folder_paths.get_full_path_or_raise(category,settings[key]))))
-    recipe=dict(pipeline=ENGINE,runtime=runtime_key(),options=runtime_options(parent is not None),mode=s["mode"],frames=geometry(s)[0],opening=s.get("opening",""),ending=s.get("ending",""),
+    # Keep default runtime options identical for backward compatibility with existing takes.
+    base_opts = runtime_options(parent is not None, user_options=settings.get("options"),
+                                spectral_boost=bool(settings.get("spectral_boost", False)))
+    sig_opts = {k: v for k, v in base_opts.items() if k not in ("residency_policy", "preload_codecs")}
+    recipe=dict(pipeline=ENGINE,runtime=runtime_key(),options=_freeze_value(sig_opts),mode=s["mode"],frames=geometry(s)[0],opening=s.get("opening",""),ending=s.get("ending",""),
                 prompt=s["prompt"],seed=s.get("seed",0),pictures=[stamp(input_path(root,p)) for p in pics],
                 voices=[stamp(input_path(root,p)) for p in voices],models=model_stamps,
                 loras=[(stamp(x.path),str(x)) for x in (settings.get("lora_stack") or ())],
                 size=[settings["width"],settings["height"]],parent=parent and [parent.parent.name,parent.name],
                 join=([settings["color_match"],settings["flow_transition"],settings["transition_frames"] if settings["flow_transition"] else 7] if parent else None))
+    plato_key = settings.get("plato_key")
+    if plato_key and plato_key != "none":
+        recipe["plato_key"] = stamp(_resolve_model_subdir_file("plato_keys", plato_key))
+    if parent:
+        cm = s.get("continuation_mode", "audio_video")
+        if cm != "audio_video":
+            recipe["continuation_mode"] = cm
+        if cm != "audio_only" and s.get("drift_anchor"):
+            anc = anchor_parent or parent
+            recipe["drift_anchor"] = [anc.parent.name, anc.name, float(s.get("drift_strength", 0.25))]
+    if spec is not None:
+        pic_opts = shot_picture_options(spec, s)
+        if pic_opts:
+            recipe["picture_options"] = {p: pic_opts[p] for p in pics if p in pic_opts}
+        refmods = shot_refmods(spec, s)
+        if refmods:
+            recipe["refmods"] = [
+                (stamp(_resolve_model_subdir_file("refmods", r["refmod"])), r["strength"], r["copies"])
+                for r in refmods
+            ]
     return hashlib.sha256(json.dumps(recipe,sort_keys=True).encode()).hexdigest()
 
 
@@ -166,7 +261,8 @@ def quick_plan(spec, action, settings, db, order):
             parent=parent_of(shot,shots,db,chosen)
             parent_ref=[parent.parent.name,parent.name] if parent else None
             pics,voices=assets(spec,shot)
-            key=signature(shot,pics,voices,settings,parent)
+            anchor_parent=chain_anchor_of(parent,db) if (parent and shot.get("drift_anchor")) else None
+            key=signature(shot,pics,voices,settings,parent,spec=spec,anchor_parent=anchor_parent)
             previous=db.get(sid,{}).get(latest_generated(db.get(sid,{})))
             if action==PENDING and previous and info(previous).get("signature")==key and complete(previous) and (previous/"shot.mp4").is_file():
                 path=previous
@@ -179,7 +275,7 @@ def quick_plan(spec, action, settings, db, order):
     return rows
 
 
-def preview_settings(inputs, loras):
+def preview_settings(inputs, loras, option_nodes=None):
     settings=dict(inputs)
     if any(isinstance(v,(list,dict)) for v in settings.values()):
         raise ValueError("时间轴预览需要执行节点的实际参数值。")
@@ -189,6 +285,18 @@ def preview_settings(inputs, loras):
         for item in loras:
             stack=loader.execute(lora=item["lora"],strength=float(item["strength"]),apply_mode=item["apply_mode"],extra_loras=item.get("extra_loras","[]"),stack=stack).args[0]
         settings["lora_stack"]=stack
+    if option_nodes:
+        opts=None
+        for item in option_nodes:
+            cls=nodes.NODE_CLASS_MAPPINGS.get(item["class_type"])
+            if cls is None:
+                raise ValueError(f"找不到选项节点：{item['class_type']}。")
+            kwargs=dict(item.get("inputs") or {})
+            if opts is not None:
+                kwargs["options"]=opts
+            opts=cls.execute(**kwargs).args[0]
+        if opts is not None:
+            settings["options"]=opts
     return settings
 
 
@@ -255,7 +363,13 @@ class Director:
             req[k]=("INT",{"default":v,"min":32,"max":4096,"step":32})
         req.update(color_match=("BOOLEAN",{"default":True}),flow_transition=("BOOLEAN",{"default":False}),
                    transition_frames=("INT",{"default":7,"min":1,"max":22}))
-        return {"required":req,"optional":{"lora_stack":("MIE_TELA_LORA_STACK",)}}
+        return {"required":req,"optional":{
+            "lora_stack":("MIE_TELA_LORA_STACK",),
+            "options":("MIE_TELA_OPTIONS",),
+            "plato_key":(["none",*plato_key_list()],{"default":"none"}),
+            "spectral_boost":("BOOLEAN",{"default":False}),
+            "batch_residency":("BOOLEAN",{"default":True}),
+        }}
 
     @classmethod
     def IS_CHANGED(cls,**kwargs):return float("nan")
@@ -299,49 +413,72 @@ class Director:
             return (f"检查通过：{len(shots)} 镜。依赖顺序："+" → ".join(order)+"\n"+preflight(plan,settings,db),)
         if not shutil.which("ffmpeg"):raise ValueError("找不到 ffmpeg。")
         chosen={};lines=status["lines"];progress=ProgressBar(len(order)+int(action in (FULL,ASSEMBLE,PICK_EDIT)))
-        for step,i in enumerate(order):
-            model_management.throw_exception_if_processing_interrupted()
-            status["stage"]=i
-            s=shots[i]
-            if s.get("imported_frames") or (action not in (SINGLE,PICK_RENDER) and s.get("take")):
-                chosen[i]=existing(db,i,s.get("take",0))
-                lines.append(f"{i} · 采用 {chosen[i].name}");progress.update(1);continue
-            if action==PENDING and quick_rows[i]["operation"]=="复用":
-                chosen[i]=existing(db,i,int(quick_rows[i]["version"][1:]))
-                lines.append(f"{i} · 复用 {chosen[i].name}");progress.update(1);continue
-            parent=parent_of(s,shots,db,chosen)
-            pics,voices=assets(plan,s)
-            key=signature(s,pics,voices,settings,parent)
-            if action==FULL:
-                previous=next((p for _,p in sorted(db.get(i,{}).items(),reverse=True) if info(p).get("signature")==key
-                               and complete(p) and (p/"shot.mp4").is_file()),None)
-                if previous:
-                    chosen[i]=previous;lines.append(f"{i} · 复用 {previous.name}");progress.update(1);continue
-            base=root/"shots"/i;base.mkdir(parents=True,exist_ok=True)
-            version=1+max(db.get(i,{}),default=0)
-            dest=base/f"v{version:04}"
-            LOG.info("[Tela Director] %s %s → %s",plan["project"],i,dest)
-            with tempfile.TemporaryDirectory(dir=base) as tmp:
-                stage=Path(tmp)/"take";stage.mkdir()
-                maintenance.ensure(parent)
-                report_stage("生成镜头",i,step,len(order))
-                opts=effective(s,settings)
-                started=time.monotonic()
-                render(s,pics,voices,parent,opts,stage)
-                render_time=time.monotonic()-started
-                report_stage("保存镜头",i,step,len(order))
-                media.export_mp4([stage],stage/"shot.mp4")
-                sampled,n=geometry(s)
-                save_json(stage/"take.json",dict(shot=i,version=version,parent=([parent.parent.name,parent.name] if parent else None),
-                         engine=ENGINE,signature=key,render_seconds=round(render_time,3),
-                         total_seconds=round(time.monotonic()-started,3),sampler="pika_6",steps=6,drift_control="off",width=settings["width"],height=settings["height"],frames=n,sampled=sampled,
-                         shot_plan=s,pictures=pics,voices=voices,
-                         render_options=dict(loras=[str(x) for x in (settings.get("lora_stack") or ())],
-                                             color_match=opts["color_match"],flow_transition=opts["flow_transition"],
-                                             transition_frames=opts["transition_frames"]),
-                         models={k:settings[k] for k in ("checkpoint","text_encoder","video_vae","audio_vae")}))
-                stage.rename(dest)
-            chosen[i]=dest;lines.append(f"{i} · 新版 {dest.name} · {n} 帧 · {dest/'shot.mp4'}");progress.update(1)
+        vae_cache={}
+        allow_resident=bool(settings.get("batch_residency",True))
+        try:
+            for step,i in enumerate(order):
+                model_management.throw_exception_if_processing_interrupted()
+                status["stage"]=i
+                s=shots[i]
+                if s.get("imported_frames") or (action not in (SINGLE,PICK_RENDER) and s.get("take")):
+                    chosen[i]=existing(db,i,s.get("take",0))
+                    lines.append(f"{i} · 采用 {chosen[i].name}");progress.update(1);continue
+                if action==PENDING and quick_rows[i]["operation"]=="复用":
+                    chosen[i]=existing(db,i,int(quick_rows[i]["version"][1:]))
+                    lines.append(f"{i} · 复用 {chosen[i].name}");progress.update(1);continue
+                parent=parent_of(s,shots,db,chosen)
+                anchor_parent=chain_anchor_of(parent,db) if (parent and s.get("drift_anchor")) else None
+                pics,voices=assets(plan,s)
+                pic_opts=shot_picture_options(plan,s)
+                refmods=shot_refmods(plan,s)
+                key=signature(s,pics,voices,settings,parent,spec=plan,anchor_parent=anchor_parent)
+                if action==FULL:
+                    previous=next((p for _,p in sorted(db.get(i,{}).items(),reverse=True) if info(p).get("signature")==key
+                                   and complete(p) and (p/"shot.mp4").is_file()),None)
+                    if previous:
+                        chosen[i]=previous;lines.append(f"{i} · 复用 {previous.name}");progress.update(1);continue
+                base=root/"shots"/i;base.mkdir(parents=True,exist_ok=True)
+                version=1+max(db.get(i,{}),default=0)
+                dest=base/f"v{version:04}"
+                LOG.info("[Tela Director] %s %s → %s",plan["project"],i,dest)
+                has_more_renders=any(
+                    not shots[nid].get("imported_frames")
+                    and (action in (SINGLE,PICK_RENDER) or not shots[nid].get("take"))
+                    and not (action==PENDING and quick_rows.get(nid,{}).get("operation")=="复用")
+                    for nid in order[step+1:]
+                )
+                keep_resident=allow_resident and has_more_renders
+                with tempfile.TemporaryDirectory(dir=base) as tmp:
+                    stage=Path(tmp)/"take";stage.mkdir()
+                    maintenance.ensure(parent)
+                    report_stage("生成镜头",i,step,len(order))
+                    opts=effective(s,settings)
+                    started=time.monotonic()
+                    render_meta=render(s,pics,voices,parent,opts,stage,anchor_parent=anchor_parent,
+                                       keep_resident=keep_resident,vae_cache=vae_cache,
+                                       refmods=refmods,pic_options=pic_opts)
+                    render_time=time.monotonic()-started
+                    report_stage("保存镜头",i,step,len(order))
+                    media.export_mp4([stage],stage/"shot.mp4")
+                    sampled,n=geometry(s)
+                    save_json(stage/"take.json",dict(shot=i,version=version,parent=([parent.parent.name,parent.name] if parent else None),
+                             engine=ENGINE,signature=key,render_seconds=round(render_time,3),
+                             total_seconds=round(time.monotonic()-started,3),sampler="pika_6",steps=6,
+                             continuation_mode=render_meta["continuation_mode"],
+                             drift_control=render_meta["drift_control"],width=settings["width"],height=settings["height"],frames=n,sampled=sampled,
+                             shot_plan=s,pictures=pics,voices=voices,
+                             render_options=dict(loras=[str(x) for x in (settings.get("lora_stack") or ())],
+                                                 color_match=opts["color_match"],flow_transition=opts["flow_transition"],
+                                                 transition_frames=opts["transition_frames"],
+                                                 plato_key=settings.get("plato_key","none"),
+                                                 spectral_boost=bool(settings.get("spectral_boost",False)),
+                                                 refmods=refmods),
+                             models={k:settings[k] for k in ("checkpoint","text_encoder","video_vae","audio_vae")}))
+                    stage.rename(dest)
+                db.setdefault(i,{})[version]=dest
+                chosen[i]=dest;lines.append(f"{i} · 新版 {dest.name} · {n} 帧 · {dest/'shot.mp4'}");progress.update(1)
+        finally:
+            vae_cache.clear()
         if action in (FULL,ASSEMBLE,PICK_EDIT):
             status["stage"]="拼接"
             status["lines"]=lines.copy()
@@ -416,8 +553,9 @@ NODE_DISPLAY_NAME_MAPPINGS={"TelaDirectorManifest":"故事与分镜清单","Tela
 NODE_CLASS_MAPPINGS.update(TelaDirectorManifestV2=Manifest, TelaEpisodeDirectorV2=DirectorV2)
 NODE_DISPLAY_NAME_MAPPINGS.update(TelaDirectorManifestV2="分镜导演台 V2", TelaEpisodeDirectorV2="导演台 V2 · 执行与剪辑")
 
-from . import shot_hd
+from . import shot_hd, shot_facefix
 NODE_CLASS_MAPPINGS["TelaDirectorShotHD"]=shot_hd.ShotHD
+NODE_CLASS_MAPPINGS["TelaDirectorFaceFix"]=shot_facefix.ShotFaceFix
 from .refinish import Refinish
 NODE_CLASS_MAPPINGS["TelaDirectorRefinish"]=Refinish
 NODE_CLASS_MAPPINGS["TelaDirectorFrameCache"]=maintenance.FrameCache
@@ -492,6 +630,18 @@ if getattr(PromptServer,"instance",None) is not None:
         except (KeyError,TypeError,OSError,ValueError) as exc:
             raise web.HTTPBadRequest(text=str(exc))
 
+    @PromptServer.instance.routes.get("/tela-director/assets-catalog")
+    async def director_assets_catalog(request):
+        return web.json_response(dict(refmods=refmod_list(), yolo_models=shot_facefix.yolo_bbox_models()))
+
+    @PromptServer.instance.routes.post("/tela-director/facefix-plan")
+    async def director_facefix_preview(request):
+        try:
+            info_plan=await asyncio.to_thread(shot_facefix.preview,await request.json())
+            return web.json_response(info_plan)
+        except (KeyError,TypeError,OSError,ValueError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
     @PromptServer.instance.routes.get("/tela-director/film-library")
     async def director_film_library(request):
         try:
@@ -509,6 +659,7 @@ if getattr(PromptServer,"instance",None) is not None:
             items.append(dict(path=(Path("Tela_Director")/project/path.relative_to(root)).as_posix(),
                               label="高清成片 2×" if meta.get("scale")==2 else label,shot=shot,
                               hd=bool(shot and (path.parent/shot_hd.FILE).is_file()),
+                              operation=meta.get("operation"),
                               derived=meta.get("derived_from"),seconds=meta.get("total_seconds"),preview=bool(shot and not complete(path.parent)),title=(meta.get("shot_plan") or {}).get("title"),
                               frames=meta.get("frames"),updated=updated,
                               timeline=[row["shot"] for row in meta.get("timeline",[])]))
@@ -572,7 +723,7 @@ if getattr(PromptServer,"instance",None) is not None:
             data=await request.json()
             spec=parse(data["manifest"])
             action=data["action"]
-            settings=preview_settings(data["settings"],data.get("loras",[]))
+            settings=preview_settings(data["settings"],data.get("loras",[]),data.get("option_nodes"))
             db,order=validate(spec,action,project_dir(spec["project"]),settings)
             return web.json_response(quick_plan(spec,action,settings,db,order))
         except (ValueError,KeyError,TypeError,OSError) as exc:

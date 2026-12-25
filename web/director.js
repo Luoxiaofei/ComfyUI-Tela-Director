@@ -1,5 +1,5 @@
 import {openFilms} from "./director_films.js";
-import {quickActions,queueRefinish} from "./director_quick.js";
+import {quickActions,queueRefinish,queueFaceFix} from "./director_quick.js";
 import { nextShotDialog } from "./director_next.js";
 import { cleanupDialog, reviewPanel, reviewIndex, timelineJoins } from "./director_review.js";
 import { colorEditor, paintPrompt, deskTheme } from "./director_appearance.js";
@@ -229,7 +229,7 @@ function mount(node){
         panel.append(toolbar,track,plan);article.append(panel);
         if(desk()){
             const exportShot=quickActions(panel,toolbar,node,doc);
-            button(toolbar,"成片库",()=>openFilms(host.shadowRoot,doc.project,current?.id,exportShot));
+            button(toolbar,"成片库",()=>openFilms(host.shadowRoot,doc.project,current?.id,exportShot,(sid,ver,opts)=>queueFaceFix(node,doc.project,sid,ver,opts)));
             track.onscroll=()=>{if(article.contains(track))trackLeft=track.scrollLeft;};
         }
         track.className="track";plan.className="planview";plan.textContent="正在读取磁盘版本…";
@@ -345,6 +345,38 @@ function mount(node){
             releaseEditors.push(colorEditor(commonPrompt));
             promptTools(commonPrompt,[["复制公共提示词",()=>commonPrompt.value]]);
             cardPanel(details,{doc,shot:null,commit:commitTo(null)});
+            const rmBox=el("div");rmBox.style.cssText="display:grid;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid rgba(128,128,128,.22);";
+            const rmHead=el("div");rmHead.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+            rmHead.append(el("strong","共用 RefMod 角色包（models/refmods）"));
+            const rmAdd=button(rmHead,"＋添加 RefMod",async()=>{
+                try{
+                    const res=await api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"});
+                    const files=res.ok?(await res.json()).refmods||[]:[];
+                    if(!files.length){alert("未找到 RefMod 文件。请将 .safetensors 放入 ComfyUI/models/refmods/ 目录。");return;}
+                    const pick=files.length===1?files[0]:prompt("输入要添加的 RefMod 文件名：\n"+files.join("\n"),files[0]);
+                    if(!pick||!pick.trim())return;
+                    const m=read();m.shared??={};m.shared.refmods=[...(m.shared.refmods||[]),{refmod:pick.trim(),strength:1.0,copies:1}];
+                    write(m);draw();
+                }catch(e){alert(e.message);}
+            });
+            rmBox.append(rmHead);
+            const curRefmods=doc.shared?.refmods||[];
+            if(curRefmods.length){
+                for(const [ri,item] of curRefmods.entries()){
+                    const line=el("div");line.style.cssText="display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+                    line.append(el("span",item.refmod));
+                    const st=el("input");st.type="number";st.min="0";st.max="1";st.step="0.05";st.value=String(item.strength??1);st.style.width="64px";st.title="强度 (0-1)";
+                    st.onchange=()=>{const m=read();m.shared.refmods[ri].strength=Math.max(0,Math.min(1,Number(st.value)||0));write(m);};
+                    const cp=el("input");cp.type="number";cp.min="1";cp.max="10";cp.step="1";cp.value=String(item.copies??1);cp.style.width="52px";cp.title="副本数 (1-10)";
+                    cp.onchange=()=>{const m=read();m.shared.refmods[ri].copies=Math.max(1,Math.min(10,Math.round(Number(cp.value)||1)));write(m);};
+                    line.append(el("small","强度"),st,el("small","副本"),cp);
+                    button(line,"移除",()=>{const m=read();m.shared.refmods.splice(ri,1);if(!m.shared.refmods.length)delete m.shared.refmods;write(m);draw();});
+                    rmBox.append(line);
+                }
+            }else{
+                rmBox.append(el("small","可选：将固定主角打包为 RefMod 放入 models/refmods 后挂载，首镜与续拍均生效。"));
+            }
+            details.append(rmBox);
         }else for(const [key,label,kind] of [["pictures","共用图片 · 每行一个 input 相对路径","image"],["voices","共用音色 · 每行一个 input 相对路径","audio"]]){
             pathsField(details,label,doc.shared?.[key]||[],v=>{const m=read();(m.shared??={})[key]=v;write(m);},true,kind);
         }
@@ -441,6 +473,18 @@ function mount(node){
                 {choices:[["","请选择"],...keys.map(k=>[k,k])]});
             field(r,"来源版本",String(current.source_version??"selected"),v=>set("source_version",v==="selected"?v:Number(v),v2),
                 {choices:[["selected","本次选用"],["0","运行前最新"],...takes(current.source,current.source_version)]});
+            const curCm=current.continuation_mode||"audio_video";
+            field(r,"声音衔接",curCm,v=>updateShot(id,s=>{
+                if(v==="audio_video")delete s.continuation_mode;else s.continuation_mode=v;
+                if(v==="audio_only"){delete s.drift_anchor;delete s.drift_strength;}
+            },true),{choices:[["audio_video","音画同续（默认）"],["video_only","只续画面 · 断尾音"],["audio_only","只续声音 · 切新机位"]]});
+            if(curCm!=="audio_only"){
+                const curDrift=current.drift_anchor?String(current.drift_strength??0.25):"off";
+                field(r,"防漂移锚定",curDrift,v=>updateShot(id,s=>{
+                    if(v==="off"){delete s.drift_anchor;delete s.drift_strength;}
+                    else{s.drift_anchor=true;s.drift_strength=Number(v);}
+                },false),{choices:[["off","关闭"],["0.25","锚定首镜防发灰 (0.25)"],["0.35","强锚定 (0.35)"]]});
+            }
         }else pathsField(editor,current.mode==="keyframes"?"首帧（必填）":"硬切起始图（可选）",current.opening||"",v=>set("opening",v),false,"image");
         pathsField(editor,"尾帧"+(current.mode==="keyframes"?"（必填）":"（可选）"),current.ending||"",v=>set("ending",v),false,"image");
         const ref=el("details");ref.append(el("summary","本镜素材与提示词编号"));editor.append(ref);

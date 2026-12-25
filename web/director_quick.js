@@ -47,7 +47,7 @@ async function snapshot(node,action,single){
     }
     packet.output=Object.fromEntries([...keep].map(key=>[key,structuredClone(graph[key])]));
     const runner=packet.output[id].inputs,manifest=packet.output[String(node.id)].inputs;
-    const {plan,lora_stack,action:oldAction,...settings}=runner;
+    const {plan,lora_stack,options:optionsLink,action:oldAction,...settings}=runner;
     const loras=[],seen=new Set();
     for(let link=lora_stack;link;){
         const upstream=graph[link[0]];
@@ -56,6 +56,16 @@ async function snapshot(node,action,single){
         const {lora,strength,apply_mode,stack,extra_loras="[]"}=upstream.inputs;
         if([lora,strength,apply_mode].some(Array.isArray))throw Error("预览需要 LoRA 节点的实际参数值。");
         loras.unshift({lora,strength,apply_mode,extra_loras});link=stack;
+    }
+    const option_nodes=[],seenOpts=new Set();
+    for(let link=optionsLink;link;){
+        const upstream=graph[link[0]];
+        if(seenOpts.has(link[0])||!upstream)throw Error("无法读取执行节点连接的 Options 配置。");
+        seenOpts.add(link[0]);
+        const {options:prevOpt,...rawInputs}=upstream.inputs||{};
+        if(Object.values(rawInputs).some(Array.isArray))throw Error("预览需要 Options 节点链上的实际参数值（暂不支持嵌套动态连线）。");
+        option_nodes.unshift({class_type:upstream.class_type,inputs:rawInputs});
+        link=prevOpt;
     }
     const spec=JSON.parse(manifest.manifest);
     if(action==="只重做当前镜"){
@@ -69,7 +79,7 @@ async function snapshot(node,action,single){
     // Both exports use the same take list. Only the queued action selects the encoder.
     const planAction=action===hd?original:action;
     const res=await api.fetchApi("/tela-director/quick-plan",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({manifest:manifest.manifest,action:planAction,settings,loras})});
+        body:JSON.stringify({manifest:manifest.manifest,action:planAction,settings,loras,option_nodes})});
     if(!res.ok)throw Error([404,405].includes(res.status)?"请先保存当前故事，再重启 ComfyUI 后端并刷新页面，以加载时间轴执行预览。":await res.text());
     const rows=await res.json();
     spec._director_confirmed=rows;
@@ -95,6 +105,36 @@ export async function queueRefinish(node,project,shot,version,overrides){
     const result=await api.queuePrompt(0,packet);
     if(!result?.prompt_id)throw Error("未收到任务编号，请先核对队列。");
     const job={project,label:shot+" · 重新处理接缝",state:"已排队",paint:()=>{},refinish:true};
+    jobs.set(node,job);activeJobs.set(result.prompt_id,job);
+    displayJob.get(node)?.(job);
+}
+
+export async function queueFaceFix(node,project,shot,version,opts){
+    const packet=await app.graphToPrompt();
+    const graph=packet.output;
+    const users=Object.entries(graph).filter(([,n])=>n.class_type==="TelaEpisodeDirectorV2"&&String(n.inputs.plan?.[0])===String(node.id));
+    if(users.length!==1)throw Error("请连接一个启用的 #3 执行节点。");
+    const [id,runner]=users[0];
+    const inp=runner.inputs;
+    const models={
+        checkpoint:inp.checkpoint,text_encoder:inp.text_encoder,
+        video_vae:inp.video_vae,audio_vae:inp.audio_vae,
+        plato_key:inp.plato_key||"none",
+    };
+    const loras=[],seen=new Set();
+    for(let link=inp.lora_stack;link;){
+        const upstream=graph[link[0]];
+        if(seen.has(link[0])||upstream?.class_type!=="MieTelaAddLoRA")throw Error("无法读取执行节点连接的 LoRA 配置。");
+        seen.add(link[0]);
+        const {lora,strength,apply_mode,stack,extra_loras="[]"}=upstream.inputs;
+        if([lora,strength,apply_mode].some(Array.isArray))throw Error("修脸需要 LoRA 节点的实际参数值。");
+        loras.unshift({lora,strength,apply_mode,extra_loras});link=stack;
+    }
+    const request=JSON.stringify({project,shot,version,...opts,models,loras});
+    packet.output={[id]:{class_type:"TelaDirectorFaceFix",inputs:{request}}};
+    const result=await api.queuePrompt(0,packet);
+    if(!result?.prompt_id)throw Error("未收到任务编号，请先核对队列。");
+    const job={project,label:shot+" · 局部修脸 FaceFix",state:"已排队",paint:()=>{},facefix:true};
     jobs.set(node,job);activeJobs.set(result.prompt_id,job);
     displayJob.get(node)?.(job);
 }
@@ -151,11 +191,12 @@ export function quickActions(panel,toolbar,node,doc){
         for(const [state,entries] of [["执行中",queue.queue_running],["已排队",queue.queue_pending]]){
             for(const [,id,graph] of entries||[]){
                 const source=graph?.[String(node.id)];
-                const entry=Object.values(graph||{}).find(n=>["TelaDirectorRefinish","TelaDirectorShotHD"].includes(n.class_type));
+                const entry=Object.values(graph||{}).find(n=>["TelaDirectorRefinish","TelaDirectorShotHD","TelaDirectorFaceFix"].includes(n.class_type));
                 if(entry){
                     const data=JSON.parse(entry.inputs.request);
                     if(data.project===doc.project){
-                        const job={project:doc.project,label:data.shot?data.shot+" · 重新处理接缝":"单镜高清放大",state};
+                        const suffix=entry.class_type==="TelaDirectorFaceFix"?" · 局部修脸 FaceFix":entry.class_type==="TelaDirectorRefinish"?" · 重新处理接缝":"";
+                        const job={project:doc.project,label:data.shot?(data.shot+suffix):"单镜高清放大",state};
                         jobs.set(node,job);activeJobs.set(id,job);showJob(job);return;
                     }
                     continue;
