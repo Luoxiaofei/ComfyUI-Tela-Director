@@ -1,4 +1,5 @@
 """Tela Director: official Segment Sampler, untrimmed AV archives, 24 fps edits."""
+import gc
 import json
 import logging
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
+from comfy import model_management
 from comfy.nested_tensor import NestedTensor
 from comfy_execution.progress import ProgressHandler, get_progress_state
 from server import PromptServer
@@ -36,6 +38,29 @@ def sampler():
 def is_low_vram():
     return (torch.cuda.is_available()
             and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 8 * 1024**3)
+
+
+def _release_comfy_vram():
+    model_management.unload_all_models()
+    gc.collect()
+    model_management.soft_empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _fit_low_vram_budget(opts, continuation, user_options=None):
+    if not is_low_vram():
+        return
+    if user_options and (user_options.get("vram_budget") or user_options.get("custom_vram_budget")):
+        return
+    free_bytes, _ = torch.cuda.mem_get_info()
+    free_mb = free_bytes // (1024 * 1024)
+    default_mb = 3500 if continuation else 4800
+    safe_mb = min(default_mb, max(2200, ((free_mb - 450) // 50) * 50))
+    if safe_mb < default_mb:
+        opts["custom_vram_budget"] = f"{safe_mb}mb"
+        LOG.info("[Tela Director] 当前可用显存 %d MiB，自动将本次预算从 %dmb 下调至 %dmb 防 OOM。",
+                 free_mb, default_mb, safe_mb)
 
 
 def refmod_entries_from_plan(refmods):
@@ -226,8 +251,10 @@ def render(s, pics, voices, parent, settings, stage, *, anchor_parent=None, keep
         raise ValueError("图片素材请使用静态图像。")
     audio = [reg["LoadAudio"].execute(p).args[0] for p in voices]
     samples = reg["EmptyMiniMaxH3LatentAV"].execute(width,height,count).args[0]
+    low_vram = is_low_vram()
+    effective_vae_cache = None if low_vram else vae_cache
     old, old_audio = media.tail(parent) if parent else (None,None)
-    prior = previous(parent, old, old_audio, settings, vae_cache=vae_cache) if parent else None
+    prior = previous(parent, old, old_audio, settings, vae_cache=effective_vae_cache) if parent else None
     prompt, refs = references(s, pics, images, audio, old, pic_options=pic_options)
     model = {k:settings[k] for k in ("checkpoint","text_encoder","video_vae","audio_vae")}
     model["lora_stack"] = settings.get("lora_stack")
@@ -249,6 +276,9 @@ def render(s, pics, voices, parent, settings, stage, *, anchor_parent=None, keep
         spectral_boost=bool(settings.get("spectral_boost", False)),
         refmods=refmods,
     )
+    if low_vram:
+        _release_comfy_vram()
+        _fit_low_vram_budget(opts, parent is not None, settings.get("options"))
     progress = get_progress_state()
     handler = SamplingProgress("tela-director-sampling")
     progress.register_handler(handler)
@@ -267,8 +297,11 @@ def render(s, pics, voices, parent, settings, stage, *, anchor_parent=None, keep
     finally:
         progress.unregister_handler(handler.name)
     archive(stage, av, sound)
-    vae = load_vae_cached(settings["video_vae"], vae_cache)
+    vae = load_vae_cached(settings["video_vae"], effective_vae_cache)
     frames = nodes.VAEDecode().decode(vae,video)[0].detach().cpu()
+    if low_vram:
+        del vae
+        _release_comfy_vram()
     if tuple(frames.shape)!=(count,height,width,3) or count-(H if parent else 0)!=visible:
         raise ValueError(f"异常采样尺寸 {frames.shape}")
     save_master(stage, frames, sound, old, old_audio, settings, continuation_mode=continuation_mode)
