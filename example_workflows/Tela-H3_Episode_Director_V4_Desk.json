@@ -151,7 +151,7 @@
       ],
       "size": [
         570,
-        510
+        600
       ],
       "flags": {},
       "order": 2,
@@ -262,6 +262,43 @@
           "shape": 7,
           "type": "MIE_TELA_LORA_STACK",
           "link": 2
+        },
+        {
+          "localized_name": "options",
+          "name": "options",
+          "shape": 7,
+          "type": "MIE_TELA_OPTIONS",
+          "link": null
+        },
+        {
+          "localized_name": "plato_key",
+          "name": "plato_key",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "plato_key"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "spectral_boost",
+          "name": "spectral_boost",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "spectral_boost"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "batch_residency",
+          "name": "batch_residency",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "batch_residency"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -286,7 +323,10 @@
         576,
         true,
         false,
-        7
+        7,
+        "none",
+        false,
+        true
       ]
     },
     {
