@@ -151,7 +151,7 @@ class _YoloBBoxAdapter:
         frame = image[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
         # Ultralytics accepts BGR numpy arrays when passed directly.
         bgr = frame[..., ::-1].copy()
-        results = self._model.predict(bgr, conf=float(threshold), verbose=False)
+        results = self._model.predict(bgr, conf=float(threshold), device="cpu", verbose=False)
         segments = []
         if results and results[0].boxes is not None:
             boxes = results[0].boxes
@@ -659,6 +659,9 @@ def run_facefix(data, report):
         sample_step=1,
     )
     tracks_by_id = {t["id"]: t for t in tracks}
+    del detector
+    if segment.is_low_vram():
+        segment._release_comfy_vram()
     for t in targets:
         if t["face_id"] not in tracks_by_id:
             raise ValueError(f"未找到人物 #{t['face_id']} 的连续人脸轨迹，请重新打开修脸窗口核对。")

@@ -43,9 +43,22 @@ def is_low_vram():
 def _release_comfy_vram():
     model_management.unload_all_models()
     gc.collect()
-    model_management.soft_empty_cache()
+    for fn_name in ("cleanup_models_gc", "cleanup_models", "reset_cast_buffers"):
+        fn = getattr(model_management, fn_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                LOG.debug("[Tela Director] %s skipped: %s", fn_name, exc)
+    gc.collect()
+    try:
+        model_management.soft_empty_cache(force=True)
+    except TypeError:
+        model_management.soft_empty_cache()
     if torch.cuda.is_available():
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
 
 def _fit_low_vram_budget(opts, continuation, user_options=None):
