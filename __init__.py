@@ -659,6 +659,7 @@ if getattr(PromptServer,"instance",None) is not None:
             items.append(dict(path=(Path("Tela_Director")/project/path.relative_to(root)).as_posix(),
                               label="高清成片 2×" if meta.get("scale")==2 else label,shot=shot,
                               hd=bool(shot and (path.parent/shot_hd.FILE).is_file()),
+                              hd_facefix=bool(shot and (path.parent/shot_facefix.HD_FACEFIX_META).is_file()),
                               operation=meta.get("operation"),
                               derived=meta.get("derived_from"),seconds=meta.get("total_seconds"),preview=bool(shot and not complete(path.parent)),title=(meta.get("shot_plan") or {}).get("title"),
                               frames=meta.get("frames"),updated=updated,

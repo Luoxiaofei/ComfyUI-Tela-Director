@@ -69,9 +69,15 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         const headRight=element("div");
         headRight.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
         const detLabel=element("small","检测模型");detLabel.style.color="#9fb0c6";
-        const detSel=element("select");detSel.style.cssText="width:auto;min-width:170px;";
+        const detSel=element("select");detSel.style.cssText="width:auto;min-width:150px;";
+        const resLabel=element("small","修脸分辨率");resLabel.style.color="#9fb0c6";
+        const resSel=element("select");resSel.style.cssText="width:auto;min-width:160px;";
+        for(const [v,t] of [["1x","1× 原尺寸（存为新版本）"],["2x","2× 高清修脸（推荐远景）"]]){
+            resSel.append(Object.assign(element("option",t),{value:v}));
+        }
+        resSel.value=item.hd_facefix?"2x":"1x";
         const mc=element("button","取消");mc.type="button";mc.onclick=()=>modal.close();
-        headRight.append(detLabel,detSel,mc);
+        headRight.append(resLabel,resSel,detLabel,detSel,mc);
         mh.append(mt,headRight);
         const content=element("div");
         content.style.cssText="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;";
@@ -97,7 +103,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 const planRes=await api.fetchApi("/tela-director/facefix-plan",{
                     method:"POST",
                     headers:{"Content-Type":"application/json"},
-                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||""}),
+                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||"",resolution:resSel.value}),
                 });
                 if(!planRes.ok)throw Error(await planRes.text());
                 const plan=await planRes.json();
@@ -130,14 +136,26 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     };
                     previewCol.append(img);
                 }
-                const cap=element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张人脸（从左到右编号）`);
+                const cap=element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张人脸（输出 ${plan.target_size||plan.size}）`);
                 cap.style.cssText="color:#9fb0c6;font-size:12px;text-align:center;";
                 previewCol.append(cap);
 
                 const rightCol=element("div");
                 rightCol.style.cssText="display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;padding-right:4px;";
+                const hasTinyFace=faces.some(f=>Math.min(f.bw,f.bh)<42);
+                if(resSel.value==="1x"&&hasTinyFace){
+                    const tip=element("div","提示：检测到远景小脸（< 42px），在原尺寸贴回会被像素上限锁死。建议在右上角切换为「2× 高清修脸」！");
+                    tip.style.cssText="padding:8px 10px;border-radius:8px;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.4);color:#fcd34d;font-size:12px;";
+                    rightCol.append(tip);
+                }else if(resSel.value==="2x"&&!plan.hd_exists){
+                    const tip=element("div","提示：该版本尚无 2× 高清版，提交后将自动先执行 RelayVSR 2× 放大，再在高清画面上逐人修脸。");
+                    tip.style.cssText="padding:8px 10px;border-radius:8px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.35);color:#bae6fd;font-size:12px;";
+                    rightCol.append(tip);
+                }
                 const rowsState=[];
-                const footInfo=element("small",`${item.shot} ${item.label} · ${plan.size} · ${plan.frames} 帧 · 按勾选顺序逐人修脸，原音轨与母版不变`);
+                const footInfo=element("small",resSel.value==="2x"
+                    ?`${item.shot} ${item.label} · 将写入高清 ${plan.target_size||plan.size}（shot_2x.mp4），整集高清拼接自动复用`
+                    :`${item.shot} ${item.label} · ${plan.size} · ${plan.frames} 帧 · 按勾选顺序逐人修脸，原音轨与母版不变`);
                 footInfo.style.cssText="color:#9fb0c6;font-size:12px;";
                 const go=element("button","确认提交修脸");go.type="button";
                 go.style.cssText="background:#2c5048;border-color:#477c6b;color:#eefbf6;padding:8px 18px;font-weight:600;border-radius:6px;white-space:nowrap;cursor:pointer;";
@@ -271,6 +289,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     try{
                         await facefixShot(item.shot,version,{
                             targets,
+                            resolution:resSel.value,
                             detector_model:detSel.value,
                             facefix_megapixels:1.25,
                         });
@@ -285,6 +304,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
             }
         }
         detSel.onchange=()=>loadPlan(detSel.value);
+        resSel.onchange=()=>loadPlan(detSel.value);
         await loadPlan(detSel.value);
     }
     let selectedPath;
@@ -317,7 +337,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 const label=item.shot?[item.shot,item.label,item.title].filter(Boolean).join(" · "):item.label;
                 const b=element("button",label),time=new Date(item.updated*1000).toLocaleString();
                 b.type="button";b.setAttribute("aria-pressed","false");
-                if(item.hd)b.append(element("small","已有高清 2×"));
+                if(item.hd)b.append(element("small",item.hd_facefix?"已有高清 2× · 已修脸":"已有高清 2×"));
                 if(item.preview)b.append(element("small","仅预览 · 无完整母版"));
                 if(item.derived)b.append(element("small",(item.operation==="facefix"?"修脸版 · 来自 ":"接缝版 · 来自 ")+item.derived));
                 if(item.seconds!=null)b.append(element("small",(item.derived?"处理耗时 ":"生成耗时 ")+item.seconds.toFixed(1)+" 秒"));

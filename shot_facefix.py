@@ -1,12 +1,14 @@
-"""Queue-only, non-destructive multi-face FaceFix using Mie-Tela 0.26.1 H3 Canvas."""
+"""Queue-only, non-destructive multi-face FaceFix (1x & 2x HD) using Mie-Tela 0.26.1 H3 Canvas."""
 import base64
 import hashlib
 import io
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -19,10 +21,15 @@ import torch
 import torch.nn.functional as F
 from comfy import model_management
 
-from . import media, segment
+from . import media, segment, shot_hd, upscale
 from .plan import identifier, input_path, integer
 
 LOG = logging.getLogger(__name__)
+HD_FACEFIX_META = "shot_2x_facefix.json"
+DEFAULT_CONF = 0.30
+DEFAULT_MIN_FACE = 12
+MAX_INTERP_GAP = 4
+MAX_TRACK_GAP = 10
 TRACK_COLORS = [
     (46, 213, 115),   # #1 green
     (56, 189, 248),   # #2 cyan
@@ -41,6 +48,91 @@ def yolo_bbox_models():
         for p in root.rglob("*")
         if p.is_file() and p.suffix.lower() in (".pt", ".pth", ".onnx", ".safetensors")
     )
+
+
+def has_hd_facefix(take_path, meta):
+    movie = take_path / shot_hd.FILE
+    sidecar = take_path / HD_FACEFIX_META
+    if not movie.is_file() or not sidecar.is_file():
+        return False
+    try:
+        shot_hd.check_movie(movie, meta)
+        return True
+    except ValueError:
+        return False
+
+
+def _read_video_rgb_uint8(mp4_path, expected_frames, expected_h, expected_w):
+    frame_bytes = expected_h * expected_w * 3
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", str(mp4_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode:
+        raise ValueError(f"读取高清视频失败：{res.stderr.decode('utf8', 'replace')[-500:]}")
+    expected_total = expected_frames * frame_bytes
+    raw = res.stdout
+    if len(raw) != expected_total:
+        actual_frames = len(raw) // frame_bytes if frame_bytes else 0
+        raise ValueError(f"高清视频帧数或尺寸不匹配：期望 {expected_frames}×{expected_w}×{expected_h}，实得 {actual_frames} 帧。")
+    return np.frombuffer(raw, dtype=np.uint8).reshape((expected_frames, expected_h, expected_w, 3)).copy()
+
+
+def _write_temp_ffv1_mkv(frames_u8, out_mkv, width, height):
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-framerate", str(media.FPS),
+        "-i", "pipe:0", "-c:v", "ffv1", "-pix_fmt", "bgr0", "-r", str(media.FPS), str(out_mkv),
+    ]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            for start in range(0, len(frames_u8), 4):
+                model_management.throw_exception_if_processing_interrupted()
+                proc.stdin.write(memoryview(np.ascontiguousarray(frames_u8[start:start + 4])).cast("B"))
+            proc.stdin.close()
+            stderr = proc.stderr.read().decode("utf8", "replace")
+            if proc.wait():
+                raise RuntimeError(f"写入临时无损画布失败：{stderr[-500:]}")
+        except BaseException:
+            proc.kill()
+            raise
+
+
+def _export_uint8_mp4(frames_u8, audio_path, out_mp4, width, height, seam_path=None):
+    with tempfile.TemporaryDirectory(dir=out_mp4.parent) as tmp:
+        audio_file = Path(tmp) / "audio.s16le"
+        audio = np.load(audio_path, mmap_mode="r")
+        if audio.shape != (1, 2, len(frames_u8) * media.PER_FRAME):
+            raise ValueError(f"镜头音频长度不匹配：{audio_path}")
+        stereo = audio[0].T
+        if seam_path and seam_path.is_file():
+            stereo = media.blend_audio(stereo, seam_path)
+        with audio_file.open("wb") as track:
+            for start in range(0, len(stereo), media.RATE):
+                track.write(np.rint(np.clip(stereo[start:start + media.RATE], -1, 1) * 32767).astype("<i2").tobytes())
+        movie = Path(tmp) / "movie.mp4"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{width}x{height}", "-framerate", str(media.FPS), "-i", "pipe:0",
+            "-f", "s16le", "-ar", str(media.RATE), "-ac", "2", "-i", str(audio_file),
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(movie),
+        ]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+            try:
+                for start in range(0, len(frames_u8), 4):
+                    model_management.throw_exception_if_processing_interrupted()
+                    proc.stdin.write(memoryview(np.ascontiguousarray(frames_u8[start:start + 4])).cast("B"))
+                proc.stdin.close()
+                if proc.wait():
+                    raise RuntimeError("FFmpeg 导出修脸视频失败，请查看 ComfyUI 日志。")
+            except BaseException:
+                proc.kill()
+                raise
+        os.replace(movie, out_mp4)
 
 
 class _YoloBBoxAdapter:
@@ -88,7 +180,7 @@ def load_detector(model_name):
     return _YoloBBoxAdapter(target)
 
 
-def _detect_frame(frame_np, detector, confidence=0.35, detect_size=960, min_face=18):
+def _detect_frame(frame_np, detector, confidence=DEFAULT_CONF, detect_size=960, min_face=DEFAULT_MIN_FACE):
     h, w = frame_np.shape[:2]
     scale = min(1.0, detect_size / max(h, w))
     t = torch.from_numpy(frame_np.copy()).float().div_(255.0)
@@ -122,20 +214,28 @@ def _box_iou_and_dist(a, b):
     return iou, dist
 
 
-def track_faces(arr, detector, confidence=0.35, min_face=18, max_gap=4, smoothing=5, sample_step=1):
+def track_faces(
+    arr,
+    detector,
+    confidence=DEFAULT_CONF,
+    min_face=DEFAULT_MIN_FACE,
+    max_gap=MAX_TRACK_GAP,
+    interp_gap=MAX_INTERP_GAP,
+    smoothing=5,
+    sample_step=1,
+):
     """Track one or more continuous faces across frames, sorted left-to-right."""
     n, h, w = arr.shape[:3]
     step = max(1, int(sample_step))
     indices = list(range(0, n, step))
     if indices and indices[-1] != n - 1 and n > 1 and step > 1:
         indices.append(n - 1)
-    gap_limit = max_gap if step == 1 else max(step * 2, max_gap)
+    gap_limit = max_gap if step == 1 else max(step * 3, max_gap)
     tracks = []  # each: {"boxes": {frame_idx: np.ndarray}, "last_frame": int, "confs": list}
 
     for frame_idx in indices:
         model_management.throw_exception_if_processing_interrupted()
         dets = _detect_frame(arr[frame_idx], detector, confidence=confidence, min_face=min_face)
-        # Candidate matching pairs sorted best-first (greedy unique assignment).
         pairs = []
         for ti, tr in enumerate(tracks):
             if frame_idx - tr["last_frame"] > gap_limit:
@@ -169,8 +269,6 @@ def track_faces(arr, detector, confidence=0.35, min_face=18, max_gap=4, smoothin
 
     min_hits = 1 if len(indices) <= 1 else max(2, int(len(indices) * 0.15))
     surviving = [tr for tr in tracks if len(tr["boxes"]) >= min_hits]
-
-    # Sort left-to-right by median center X.
     surviving.sort(key=lambda tr: float(np.median([b[0] for b in tr["boxes"].values()])))
 
     result = []
@@ -210,14 +308,14 @@ def track_faces(arr, detector, confidence=0.35, min_face=18, max_gap=4, smoothin
             path = [None] * n
             for fi in sorted_frames:
                 path[fi] = boxes_map[fi]
-            # Linearly interpolate missed frames within max_gap.
+            # Only interpolate short occlusions (<= interp_gap frames); longer occlusions stay None
+            # so masks never paint faces onto foreground swords/sleeves.
             for a, b in zip(sorted_frames, sorted_frames[1:]):
-                if 1 < b - a <= max_gap + 1:
+                if 1 < b - a <= interp_gap + 1:
                     ba, bb = boxes_map[a], boxes_map[b]
                     for fi in range(a + 1, b):
                         t = (fi - a) / (b - a)
                         path[fi] = ba * (1.0 - t) + bb * t
-            # Temporal moving-average smoothing.
             if radius > 0:
                 smoothed = []
                 for fi in range(n):
@@ -325,18 +423,18 @@ def _build_track_mask_and_weights(path, h, w, margin=0.10):
     return mask, tuple(weights)
 
 
-def _blend_repaired(base_frames, repaired_frames, weights):
-    if all(w == 1.0 for w in weights):
-        return repaired_frames
-    out = torch.empty_like(base_frames)
+def _blend_repaired_inplace(working_u8, repaired_f32, weights):
+    """Frame-by-frame in-place uint8 blending to keep RAM overhead tiny at 2x HD."""
     for i, w in enumerate(weights):
         if w <= 0.0:
-            out[i].copy_(base_frames[i])
-        elif w >= 1.0:
-            out[i].copy_(repaired_frames[i])
+            continue
+        rep_f = repaired_f32[i].clamp(0.0, 1.0)
+        if w >= 1.0:
+            working_u8[i] = rep_f.mul(255.0).round().byte().numpy()
         else:
-            torch.lerp(base_frames[i], repaired_frames[i], w, out=out[i])
-    return out
+            base_f = working_u8[i].astype(np.float32) * (1.0 / 255.0)
+            blended = base_f * (1.0 - w) + rep_f.numpy() * w
+            working_u8[i] = np.rint(np.clip(blended, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
 def load_portrait(rel_path, max_mp=1.0):
@@ -364,6 +462,9 @@ def preview(data):
     version = integer(data["version"], "原版本")
     if not version:
         raise ValueError("请指定具体的镜头版本。")
+    resolution = data.get("resolution", "1x")
+    if resolution not in ("1x", "2x"):
+        raise ValueError("resolution 仅支持 1x 或 2x。")
     denoise = float(data.get("denoise", 0.30))
     if not (0.05 <= denoise <= 0.85):
         raise ValueError("修脸重绘强度须在 0.05 到 0.85 之间。")
@@ -381,18 +482,35 @@ def preview(data):
     source = existing(db, shot, version)
     meta = info(source)
     maintenance.ensure(source)
-    arr = np.load(source / "frames.npy", mmap_mode="r")
-    n = int(arr.shape[0])
+
+    hd_movie = source / shot_hd.FILE
+    hd_exists = False
+    if hd_movie.is_file():
+        try:
+            shot_hd.check_movie(hd_movie, meta)
+            hd_exists = True
+        except ValueError:
+            hd_exists = False
+
+    n, h, w = meta["frames"], meta["height"], meta["width"]
+    scale_display = 1
+    if resolution == "2x" and hd_exists:
+        arr = _read_video_rgb_uint8(hd_movie, n, h * 2, w * 2)
+    else:
+        arr = np.load(source / "frames.npy", mmap_mode="r")
+        if resolution == "2x":
+            scale_display = 2
+
     sample_step = max(1, n // 24)
     detector = load_detector(detector_model)
-    tracks = track_faces(arr, detector, confidence=0.35, min_face=18, sample_step=sample_step)
+    tracks = track_faces(arr, detector, confidence=DEFAULT_CONF, min_face=DEFAULT_MIN_FACE, sample_step=sample_step)
     preview_url, preview_frame = render_preview_data_url(arr, tracks)
     faces_summary = [
         dict(
             id=t["id"],
             pos_label=t["pos_label"],
-            bw=t["bw"],
-            bh=t["bh"],
+            bw=t["bw"] * scale_display,
+            bh=t["bh"] * scale_display,
             avg_conf=t["avg_conf"],
             coverage=t["coverage"],
             color=t["color"],
@@ -404,8 +522,12 @@ def preview(data):
         shot=shot,
         version=version,
         version_name=source.name,
+        resolution=resolution,
+        hd_exists=hd_exists,
+        hd_facefix=bool(hd_exists and (source / HD_FACEFIX_META).is_file()),
         frames=meta["frames"],
-        size=f"{meta['width']}×{meta['height']}",
+        size=f"{w}×{h}",
+        target_size=f"{w * 2}×{h * 2}" if resolution == "2x" else f"{w}×{h}",
         denoise=denoise,
         portrait=portrait,
         detector_model=detector_model,
@@ -449,6 +571,7 @@ def _normalize_targets(data):
 
 
 def run_facefix(data, report):
+    from comfy_api.latest import InputImpl
     from . import catalog, existing, info, preview_settings, project_dir, save_json
     from .maintenance import ensure
 
@@ -462,6 +585,9 @@ def run_facefix(data, report):
     version = integer(data["version"], "原版本")
     if not version:
         raise ValueError("请指定具体的镜头版本。")
+    resolution = data.get("resolution", "1x")
+    if resolution not in ("1x", "2x"):
+        raise ValueError("resolution 仅支持 1x 或 2x。")
     targets = _normalize_targets(data)
     models = yolo_bbox_models()
     if not models:
@@ -477,8 +603,10 @@ def run_facefix(data, report):
         raise ValueError("不处理链接目录。")
 
     n, h, w = meta["frames"], meta["height"], meta["width"]
-    if w % 32 or h % 32:
-        raise ValueError(f"FaceFix 需要宽高均为 32 的倍数，当前为 {w}×{h}。")
+    is_2x = resolution == "2x"
+    work_w, work_h = (w * 2, h * 2) if is_2x else (w, h)
+    if work_w % 32 or work_h % 32:
+        raise ValueError(f"FaceFix 需要宽高均为 32 的倍数，当前为 {work_w}×{work_h}。")
 
     model_cfg = data.get("models") or meta.get("models") or {}
     settings = preview_settings(model_cfg, data.get("loras") or [])
@@ -490,91 +618,152 @@ def run_facefix(data, report):
 
     ensure(source)
     started = time.monotonic()
+
+    if is_2x:
+        hd_movie = source / shot_hd.FILE
+        need_upscale = True
+        if hd_movie.is_file():
+            shot_hd.check_movie(hd_movie, meta)
+            need_upscale = False
+        if need_upscale:
+            report("先执行 RelayVSR 2× 放大", shot)
+            enhance = upscale.load()
+            try:
+                with tempfile.TemporaryDirectory(dir=source) as tmp:
+                    out = Path(tmp) / shot_hd.FILE
+                    media.export_mp4([source], out, upscale=enhance)
+                    shot_hd.check_movie(out, meta)
+                    model_management.throw_exception_if_processing_interrupted()
+                    out.rename(hd_movie)
+            finally:
+                del enhance
+                segment._release_comfy_vram()
+        report("读取 2× 高清画面", shot)
+        working_u8 = _read_video_rgb_uint8(hd_movie, n, work_h, work_w)
+    else:
+        arr = np.load(source / "frames.npy", mmap_mode="r")
+        if tuple(arr.shape) != (n, h, w, 3):
+            raise ValueError("原版本画面母版尺寸异常。")
+        working_u8 = arr.copy()
+        del arr
+
     report("多人人脸检测跟踪", shot)
-    arr = np.load(source / "frames.npy", mmap_mode="r")
-    if tuple(arr.shape) != (n, h, w, 3):
-        raise ValueError("原版本画面母版尺寸异常。")
     detector = load_detector(detector_model)
-    tracks = track_faces(arr, detector, confidence=0.35, min_face=18, sample_step=1)
+    tracks = track_faces(
+        working_u8,
+        detector,
+        confidence=DEFAULT_CONF,
+        min_face=DEFAULT_MIN_FACE,
+        max_gap=MAX_TRACK_GAP,
+        interp_gap=MAX_INTERP_GAP,
+        sample_step=1,
+    )
     tracks_by_id = {t["id"]: t for t in tracks}
     for t in targets:
         if t["face_id"] not in tracks_by_id:
             raise ValueError(f"未找到人物 #{t['face_id']} 的连续人脸轨迹，请重新打开修脸窗口核对。")
 
-    working = torch.from_numpy(arr.copy()).float().div_(255.0)
-    del arr
     seed = int((meta.get("shot_plan") or {}).get("seed", 66))
     low_vram = segment.is_low_vram()
+    grow_px, feather_px = (4, 8) if is_2x else (2, 4)
 
-    for idx, t in enumerate(targets, 1):
-        model_management.throw_exception_if_processing_interrupted()
-        face_id = t["face_id"]
-        t_denoise = t["denoise"]
-        t_portrait = t["portrait"]
-        report(f"局部修脸 #{face_id} ({idx}/{len(targets)})", shot)
-        mask, weights = _build_track_mask_and_weights(tracks_by_id[face_id]["path"], h, w, margin=0.10)
-        canvas = reg["MieTelaH3Canvas"].execute(
-            source=working,
-            mask=mask,
-            denoise=t_denoise,
-            diff_diffusion="auto",
-            facefix=True,
-            invert=False,
-            grow=2,
-            feather=4,
-            frame_policy="Pad Last Frame & Trim",
+    with tempfile.TemporaryDirectory(dir=source) as work_tmp:
+        tmp_mkv = Path(work_tmp) / "canvas_src.mkv"
+        for idx, t in enumerate(targets, 1):
+            model_management.throw_exception_if_processing_interrupted()
+            face_id = t["face_id"]
+            t_denoise = t["denoise"]
+            t_portrait = t["portrait"]
+            report(f"局部修脸{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)})", shot)
+            mask, weights = _build_track_mask_and_weights(tracks_by_id[face_id]["path"], work_h, work_w, margin=0.10)
+            _write_temp_ffv1_mkv(working_u8, tmp_mkv, work_w, work_h)
+            canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
+            canvas = reg["MieTelaH3Canvas"].execute(
+                source=canvas_source,
+                mask=mask,
+                denoise=t_denoise,
+                diff_diffusion="auto",
+                facefix=True,
+                invert=False,
+                grow=grow_px,
+                feather=feather_px,
+                frame_policy="Pad Last Frame & Trim",
+                facefix_megapixels=facefix_mp,
+            ).args[0]
+
+            refs = {"canvas": canvas}
+            if t_portrait:
+                portrait_img = load_portrait(t_portrait, max_mp=1.0)
+                refs["reference_images"] = {"ref_image_0": portrait_img}
+                prompt = (
+                    "Restore and refine the face of the person from <Picture 1>, "
+                    "keeping exact expression, lip sync, lighting, and camera angle."
+                )
+            else:
+                prompt = (
+                    "Restore crisp, natural facial details while preserving exact expression, "
+                    "lip sync, lighting, and camera angle."
+                )
+
+            opts = {"attention_mode": "spark", "residency_policy": "Release After Run"}
+            if low_vram:
+                opts["custom_vram_budget"] = "4800mb"
+                segment._release_comfy_vram()
+                segment._fit_low_vram_budget(opts, continuation=False, user_options=None)
+            elif torch.cuda.is_available() and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 12 * 1024**3:
+                opts["custom_vram_budget"] = "8gb"
+
+            sampler_out = reg["MieTelaRef2VASamplerV2"].execute(
+                model=model,
+                prompt=prompt,
+                start_from="empty latent",
+                seed=seed + idx - 1,
+                steps=6,
+                sampler="pika_6",
+                denoise=1.0,
+                references=refs,
+                options=opts,
+                audio_mode="none",
+            ).args
+            repaired = sampler_out[2]
+            if not isinstance(repaired, torch.Tensor):
+                msg = getattr(repaired, "message", None) or f"采样器未返回修脸画面（{type(repaired).__name__}）。"
+                raise RuntimeError(msg)
+            repaired = repaired.detach().cpu()
+
+            if tuple(repaired.shape) != (n, work_h, work_w, 3):
+                raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, work_h, work_w, 3)}")
+
+            model_management.throw_exception_if_processing_interrupted()
+            report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
+            _blend_repaired_inplace(working_u8, repaired, weights)
+            del repaired, mask, canvas, canvas_source
+            if low_vram:
+                segment._release_comfy_vram()
+
+    if is_2x:
+        report("保存 2× 高清修脸版", shot)
+        hd_movie = source / shot_hd.FILE
+        with tempfile.TemporaryDirectory(dir=source) as tmp:
+            out_mp4 = Path(tmp) / shot_hd.FILE
+            _export_uint8_mp4(working_u8, source / "audio.npy", out_mp4, work_w, work_h)
+            shot_hd.check_movie(out_mp4, meta)
+            model_management.throw_exception_if_processing_interrupted()
+            os.replace(out_mp4, hd_movie)
+        save_json(source / HD_FACEFIX_META, dict(
+            shot=shot,
+            version=version,
+            resolution="2x",
+            width=work_w,
+            height=work_h,
+            frames=n,
+            targets=targets,
+            detector_model=detector_model,
             facefix_megapixels=facefix_mp,
-        ).args[0]
-
-        refs = {"canvas": canvas}
-        if t_portrait:
-            portrait_img = load_portrait(t_portrait, max_mp=1.0)
-            refs["reference_images"] = {"ref_image_0": portrait_img}
-            prompt = (
-                "Restore and refine the face of the person from <Picture 1>, "
-                "keeping exact expression, lip sync, lighting, and camera angle."
-            )
-        else:
-            prompt = (
-                "Restore crisp, natural facial details while preserving exact expression, "
-                "lip sync, lighting, and camera angle."
-            )
-
-        opts = {"attention_mode": "spark", "residency_policy": "Release After Run"}
-        if low_vram:
-            opts["custom_vram_budget"] = "4800mb"
-            segment._release_comfy_vram()
-            segment._fit_low_vram_budget(opts, continuation=False, user_options=None)
-        elif torch.cuda.is_available() and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 12 * 1024**3:
-            opts["custom_vram_budget"] = "8gb"
-
-        sampler_out = reg["MieTelaRef2VASamplerV2"].execute(
-            model=model,
-            prompt=prompt,
-            start_from="empty latent",
-            seed=seed + idx - 1,
-            steps=6,
-            sampler="pika_6",
-            denoise=1.0,
-            references=refs,
-            options=opts,
-            audio_mode="none",
-        ).args
-        repaired = sampler_out[2]
-        if not isinstance(repaired, torch.Tensor):
-            msg = getattr(repaired, "message", None) or f"采样器未返回修脸画面（{type(repaired).__name__}）。"
-            raise RuntimeError(msg)
-        repaired = repaired.detach().cpu()
-
-        if tuple(repaired.shape) != (n, h, w, 3):
-            raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, h, w, 3)}")
-
-        model_management.throw_exception_if_processing_interrupted()
-        report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
-        working = _blend_repaired(working, repaired, weights)
-        del repaired, mask, canvas
-        if low_vram:
-            segment._release_comfy_vram()
+            total_seconds=round(time.monotonic() - started, 3),
+            updated=time.time(),
+        ))
+        return source
 
     base = source.parent
     number = max(db[shot]) + 1
@@ -582,8 +771,8 @@ def run_facefix(data, report):
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         stage = Path(tmp) / "take"
         stage.mkdir()
-        media.write_frames(stage / "frames.npy", working)
-        del working
+        np.save(stage / "frames.npy", working_u8)
+        del working_u8
         for fname in ("audio.npy", "seam.npy", "av.safetensors"):
             if (source / fname).is_file():
                 shutil.copyfile(source / fname, stage / fname)
@@ -633,5 +822,8 @@ class ShotFaceFix:
         data = json.loads(request)
         with project_lock:
             path = run_facefix(data, report_stage)
-            report_stage(f"已保存修脸版 {path.name}", data["shot"])
+            if data.get("resolution") == "2x":
+                report_stage(f"已保存 2× 高清修脸版 {path.name}", data["shot"])
+            else:
+                report_stage(f"已保存修脸版 {path.name}", data["shot"])
         return {"ui": {"text": [path.name]}, "result": ()}

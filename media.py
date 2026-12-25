@@ -91,7 +91,35 @@ def export_mp4(takes, output, seams=None, *, upscale=None, warnings=None):
                "-movflags","+faststart",str(movie)]
         with subprocess.Popen(cmd,stdin=subprocess.PIPE) as proc:
             try:
-                for p in takes:
+                for p, shape in zip(takes, shapes):
+                    if upscale and (p / "shot_2x.mp4").is_file() and (p / "shot_2x_facefix.json").is_file():
+                        import json as _json
+                        from . import shot_hd
+                        meta = _json.loads((p / "take.json").read_text("utf8"))
+                        try:
+                            shot_hd.check_movie(p / "shot_2x.mp4", meta)
+                            logging.info("[Tela Director] 高清拼接复用 %s/%s 的 2× 修脸高清版", p.parent.name, p.name)
+                            dec = subprocess.Popen(
+                                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                                 "-i", str(p / "shot_2x.mp4"), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                                stdout=subprocess.PIPE,
+                            )
+                            try:
+                                chunk = w * h * 3 * 4
+                                while True:
+                                    model_management.throw_exception_if_processing_interrupted()
+                                    buf = dec.stdout.read(chunk)
+                                    if not buf:
+                                        break
+                                    proc.stdin.write(buf)
+                                if dec.wait():
+                                    raise RuntimeError("读取 2× 修脸高清版失败")
+                            except BaseException:
+                                dec.kill()
+                                raise
+                            continue
+                        except ValueError as exc:
+                            logging.warning("[Tela Director] 2× 修脸高清版校验未通过，回退 RelayVSR 重放：%s", exc)
                     arr = np.load(p/"frames.npy", mmap_mode="r")
                     batches = upscale(arr) if upscale else (arr[i:i+4] for i in range(0,len(arr),4))
                     for batch in batches:
