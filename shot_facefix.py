@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 
 import folder_paths
+import cv2
 import nodes
 import numpy as np
 from PIL import Image, ImageDraw
@@ -26,6 +27,8 @@ from .plan import identifier, input_path, integer
 
 LOG = logging.getLogger(__name__)
 HD_FACEFIX_META = "shot_2x_facefix.json"
+HD_BASE_FILE = "shot_2x_base.mp4"
+RESTORE_EXTS = {".pth", ".safetensors", ".onnx"}
 DEFAULT_CONF = 0.30
 DEFAULT_MIN_FACE = 12
 MAX_INTERP_GAP = 4
@@ -47,6 +50,58 @@ def yolo_bbox_models():
         p.relative_to(root).as_posix()
         for p in root.rglob("*")
         if p.is_file() and p.suffix.lower() in (".pt", ".pth", ".onnx", ".safetensors")
+    )
+
+
+def _facerestore_dirs():
+    candidates = [
+        Path(folder_paths.models_dir) / "facerestore_models",
+        Path(folder_paths.models_dir) / "face_restore",
+    ]
+    try:
+        for p in folder_paths.get_folder_paths("upscale_models"):
+            parent = Path(p).parent
+            candidates.append(parent / "facerestore_models")
+            candidates.append(parent / "face_restore")
+    except Exception:
+        pass
+    seen = set()
+    dirs = []
+    for d in candidates:
+        try:
+            resolved = d.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        dirs.append(resolved)
+    return dirs
+
+
+def facerestore_models():
+    seen = set()
+    items = []
+    for root in _facerestore_dirs():
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.suffix.lower() in RESTORE_EXTS:
+                rel = p.relative_to(root).as_posix()
+                if rel not in seen:
+                    seen.add(rel)
+                    items.append(rel)
+    return sorted(items)
+
+
+def _resolve_facerestore_model(name):
+    rel = (name or "").strip().replace("\\", "/")
+    if not rel:
+        raise ValueError("未指定人脸复原模型。")
+    for root in _facerestore_dirs():
+        target = (root / rel).resolve()
+        if target.is_relative_to(root) and target.is_file() and target.suffix.lower() in RESTORE_EXTS:
+            return target
+    raise ValueError(
+        f"找不到人脸复原模型：{rel}。请将 GFPGANv1.4.pth / RestoreFormer.pth / codeformer.onnx 放入 models/facerestore_models/ 目录。"
     )
 
 
@@ -437,7 +492,202 @@ def _blend_repaired_inplace(working_u8, repaired_f32, weights):
             working_u8[i] = np.rint(np.clip(blended, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
-def load_portrait(rel_path, max_mp=1.0):
+def _adaptive_facefix_mp(path, work_w, work_h, requested_mp=1.25):
+    """Cap FaceFix internal render megapixels for small/distant faces to avoid 4x+ over-upscale artifacts."""
+    boxes = [b for b in path if b is not None]
+    if not boxes:
+        return float(requested_mp)
+    med_short = float(np.median([min(b[2], b[3]) for b in boxes]))
+    med_long = float(np.median([max(b[2], b[3]) for b in boxes]))
+    if med_short >= 75.0:
+        return float(requested_mp)
+    xs1 = [max(0.0, b[0] - 1.1 * med_long) for b in boxes]
+    ys1 = [max(0.0, b[1] - 1.1 * med_long) for b in boxes]
+    xs2 = [min(float(work_w), b[0] + 1.1 * med_long) for b in boxes]
+    ys2 = [min(float(work_h), b[1] + 1.1 * med_long) for b in boxes]
+    crop_w = max(1.0, max(xs2) - min(xs1))
+    crop_h = max(1.0, max(ys2) - min(ys1))
+    crop_mp = max(0.01, (crop_w * crop_h) / 1_000_000.0)
+    if med_short >= 48.0:
+        cap_mp = min(0.90, max(0.45, crop_mp * (2.5 ** 2)))
+    else:
+        cap_mp = min(0.55, max(0.28, crop_mp * (2.1 ** 2)))
+    raw_mp = min(float(requested_mp), cap_mp)
+    eff_mp = max(0.25, round(raw_mp * 20.0) / 20.0)
+    LOG.info(
+        "[Tela Director] FaceFix 自适应像素上限: med_face=%.1fpx crop≈%.3fMP -> %.2fMP",
+        med_short,
+        crop_mp,
+        eff_mp,
+    )
+    return eff_mp
+
+
+class _FaceRestorer:
+    """Zero-extra-dependency face restorer powered by ComfyUI's built-in spandrel or onnxruntime."""
+
+    def __init__(self, model_path):
+        self.model_path = Path(model_path)
+        self.backend = None
+        self.arch = None
+        self.size = 512
+        self._desc = None
+        self._session = None
+        self._inputs = None
+        self._device = model_management.get_torch_device() if torch.cuda.is_available() else torch.device("cpu")
+
+        if self.model_path.suffix.lower() == ".onnx":
+            import onnxruntime as ort
+
+            available = ort.get_available_providers()
+            providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in available] or available
+            try:
+                self._session = ort.InferenceSession(str(self.model_path), providers=providers)
+            except Exception as exc:
+                LOG.info("[Tela Director] ONNX CUDA 初始化回退到 CPU：%s", exc)
+                self._session = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+            self._inputs = self._session.get_inputs()
+            shape = self._inputs[0].shape
+            if len(shape) == 4 and isinstance(shape[2], int) and shape[2] > 0:
+                self.size = int(shape[2])
+            self.backend = "onnx"
+            self.arch = "ONNX"
+        else:
+            import spandrel
+
+            desc = spandrel.ModelLoader().load_from_file(str(self.model_path))
+            arch_id = getattr(desc.architecture, "id", "")
+            if arch_id not in ("GFPGAN", "RestoreFormer"):
+                raise ValueError(
+                    f"不支持的人脸复原模型架构：{arch_id}（目前支持 GFPGAN、RestoreFormer、ONNX CodeFormer/GFPGAN/GPEN）。"
+                )
+            desc.model.eval()
+            desc.to(self._device)
+            self._desc = desc
+            self.backend = "spandrel"
+            self.arch = arch_id
+            self.size = 512
+
+    def restore_patch(self, rgb_u8, strength=0.75):
+        if self.backend == "onnx":
+            inp0 = self._inputs[0]
+            x = rgb_u8.astype(np.float32) / 255.0
+            x = (x - 0.5) * 2.0
+            x = np.transpose(x, (2, 0, 1))[None, ...]
+            feed = {inp0.name: np.ascontiguousarray(x, dtype=np.float32)}
+            if len(self._inputs) >= 2:
+                inp_w = self._inputs[1]
+                fidelity = max(0.25, min(0.90, 1.15 - 0.5 * float(strength)))
+                dtype = np.float64 if "double" in (inp_w.type or "") else np.float32
+                w_shape = inp_w.shape
+                if not w_shape:
+                    feed[inp_w.name] = np.array(fidelity, dtype=dtype)
+                else:
+                    feed[inp_w.name] = np.full(
+                        [s if isinstance(s, int) and s > 0 else 1 for s in w_shape],
+                        fidelity,
+                        dtype=dtype,
+                    )
+            out = self._session.run(None, feed)[0]
+            out = np.asarray(out[0], dtype=np.float32)
+            out = np.transpose(out, (1, 2, 0))
+            if float(out.min()) < -0.1:
+                out = (out + 1.0) * 0.5
+            out = np.clip(out, 0.0, 1.0)
+            return np.rint(out * 255.0).astype(np.uint8)
+
+        t = torch.from_numpy(np.ascontiguousarray(rgb_u8)).to(device=self._device, dtype=torch.float32).div_(255.0)
+        t = t.permute(2, 0, 1).unsqueeze(0)
+        with torch.inference_mode():
+            if self.arch == "GFPGAN":
+                x = (t - 0.5) * 2.0
+                out = self._desc.model(x, randomize_noise=False)[0]
+                out = (out.clamp(-1.0, 1.0) + 1.0) * 0.5
+            else:
+                out = self._desc(t).clamp(0.0, 1.0)
+        arr = out[0].permute(1, 2, 0).detach().cpu().numpy()
+        return np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    def close(self):
+        self._desc = None
+        self._session = None
+        self._inputs = None
+        segment._release_comfy_vram()
+
+
+def _apply_fast_restore_track(working_u8, path, weights, restorer, strength=0.75):
+    """Per-frame affine crop -> restore -> inverse warp with color matching and soft elliptical blend."""
+    n, h, w = working_u8.shape[:3]
+    dst_size = int(restorer.size)
+    s_val = float(strength)
+    for i in range(n):
+        model_management.throw_exception_if_processing_interrupted()
+        wt = float(weights[i]) if i < len(weights) else 0.0
+        box = path[i] if i < len(path) else None
+        if wt <= 0.0 or box is None:
+            continue
+        cx, cy, bw, bh = [float(v) for v in box]
+        side = max(32.0, max(bw, bh) * 1.9)
+        center_x = cx
+        center_y = cy - 0.04 * bh
+        scale = dst_size / side
+        tx = dst_size * 0.5 - scale * center_x
+        ty = dst_size * 0.5 - scale * center_y
+        M = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+
+        frame = working_u8[i]
+        patch = cv2.warpAffine(
+            frame,
+            M,
+            (dst_size, dst_size),
+            flags=cv2.INTER_CUBIC if scale >= 1.0 else cv2.INTER_AREA,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        restored = restorer.restore_patch(patch, strength=s_val)
+
+        rx = max(1.0, bw * 0.56)
+        ry = max(1.0, bh * 0.56)
+        x1 = max(0, int(math.floor(center_x - rx - 2.0)))
+        y1 = max(0, int(math.floor(center_y - ry - 2.0)))
+        x2 = min(w, int(math.ceil(center_x + rx + 2.0)))
+        y2 = min(h, int(math.ceil(center_y + ry + 2.0)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        inv_scale = 1.0 / scale
+        M_inv = np.array(
+            [
+                [inv_scale, 0.0, (center_x - side * 0.5) - x1],
+                [0.0, inv_scale, (center_y - side * 0.5) - y1],
+            ],
+            dtype=np.float32,
+        )
+        roi_w, roi_h = x2 - x1, y2 - y1
+        warped = cv2.warpAffine(
+            restored,
+            M_inv,
+            (roi_w, roi_h),
+            flags=cv2.INTER_AREA if inv_scale < 1.0 else cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+
+        yy, xx = np.ogrid[y1:y2, x1:x2]
+        r2 = ((yy - center_y) / ry) ** 2 + ((xx - center_x) / rx) ** 2
+        ell = np.clip((1.0 - r2) / 0.55, 0.0, 1.0).astype(np.float32)
+        ell = ell * ell * (3.0 - 2.0 * ell)
+
+        orig_f = frame[y1:y2, x1:x2].astype(np.float32)
+        rep_f = warped.astype(np.float32)
+        core = ell > 0.35
+        if np.any(core):
+            orig_mean = orig_f[core].mean(axis=0)
+            rep_mean = rep_f[core].mean(axis=0)
+            rep_f = np.clip(rep_f + (orig_mean - rep_mean) * 0.55, 0.0, 255.0)
+        alpha = (ell * (s_val * wt))[..., None]
+        frame[y1:y2, x1:x2] = np.rint(np.clip(orig_f * (1.0 - alpha) + rep_f * alpha, 0.0, 255.0)).astype(np.uint8)
+
+
+def load_portrait(rel_path, max_mp=1.0, detector=None, auto_crop=True):
     if not rel_path:
         return None
     full = input_path(Path(folder_paths.get_input_directory()), rel_path)
@@ -445,6 +695,50 @@ def load_portrait(rel_path, max_mp=1.0):
     if img.ndim != 4 or len(img) != 1:
         raise ValueError("人物参考图请使用静态单张图像。")
     h, w = img.shape[1], img.shape[2]
+    if auto_crop and detector is not None:
+        img_u8 = img[0, ..., :3].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        dets = _detect_frame(img_u8, detector, confidence=0.25, detect_size=960, min_face=16)
+        if dets:
+            dets.sort(key=lambda item: float(item[0][2] * item[0][3]), reverse=True)
+            area_0 = float(dets[0][0][2] * dets[0][0][3])
+            area_1 = float(dets[1][0][2] * dets[1][0][3]) if len(dets) > 1 else 0.0
+            if len(dets) == 1 or area_0 >= 2.0 * area_1:
+                cx, cy, bw, bh = [float(v) for v in dets[0][0]]
+                face_ratio = area_0 / max(1, h * w)
+                if face_ratio < 0.18:
+                    side = min(float(max(h, w)), max(bw, bh) * 2.6)
+                    half = side * 0.5
+                    cy_s = cy + 0.15 * bh
+                    x1 = cx - half
+                    y1 = cy_s - half
+                    x2 = cx + half
+                    y2 = cy_s + half
+                    if x1 < 0:
+                        x2 -= x1
+                        x1 = 0.0
+                    if x2 > w:
+                        x1 -= (x2 - w)
+                        x2 = float(w)
+                    if y1 < 0:
+                        y2 -= y1
+                        y1 = 0.0
+                    if y2 > h:
+                        y1 -= (y2 - h)
+                        y2 = float(h)
+                    ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+                    ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+                    if ix2 - ix1 >= 64 and iy2 - iy1 >= 64:
+                        img = img[:, iy1:iy2, ix1:ix2, :]
+                        LOG.info(
+                            "[Tela Director] 参考图自动裁切大头照: %s %dx%d -> %dx%d (face_ratio=%.3f)",
+                            rel_path,
+                            w,
+                            h,
+                            ix2 - ix1,
+                            iy2 - iy1,
+                            face_ratio,
+                        )
+                        h, w = img.shape[1], img.shape[2]
     target_px = max_mp * 1_000_000
     if h * w > target_px * 1.05:
         scale = math.sqrt(target_px / (h * w))
@@ -483,19 +777,36 @@ def preview(data):
     meta = info(source)
     maintenance.ensure(source)
 
+    hd_base = source / HD_BASE_FILE
     hd_movie = source / shot_hd.FILE
     hd_exists = False
-    if hd_movie.is_file():
+    preview_hd_path = None
+    if hd_base.is_file():
+        try:
+            shot_hd.check_movie(hd_base, meta)
+            hd_exists = True
+            preview_hd_path = hd_base
+        except ValueError:
+            pass
+    if not hd_exists and hd_movie.is_file():
         try:
             shot_hd.check_movie(hd_movie, meta)
             hd_exists = True
+            preview_hd_path = hd_movie
         except ValueError:
-            hd_exists = False
+            pass
+
+    hd_facefix_engine = None
+    if hd_exists and (source / HD_FACEFIX_META).is_file():
+        try:
+            hd_facefix_engine = json.loads((source / HD_FACEFIX_META).read_text("utf8")).get("engine")
+        except (OSError, ValueError):
+            pass
 
     n, h, w = meta["frames"], meta["height"], meta["width"]
     scale_display = 1
-    if resolution == "2x" and hd_exists:
-        arr = _read_video_rgb_uint8(hd_movie, n, h * 2, w * 2)
+    if resolution == "2x" and preview_hd_path is not None:
+        arr = _read_video_rgb_uint8(preview_hd_path, n, h * 2, w * 2)
     else:
         arr = np.load(source / "frames.npy", mmap_mode="r")
         if resolution == "2x":
@@ -522,15 +833,19 @@ def preview(data):
         shot=shot,
         version=version,
         version_name=source.name,
+        operation=meta.get("operation"),
+        derived_from=meta.get("derived_from"),
         resolution=resolution,
         hd_exists=hd_exists,
         hd_facefix=bool(hd_exists and (source / HD_FACEFIX_META).is_file()),
+        hd_facefix_engine=hd_facefix_engine,
         frames=meta["frames"],
         size=f"{w}×{h}",
         target_size=f"{w * 2}×{h * 2}" if resolution == "2x" else f"{w}×{h}",
         denoise=denoise,
         portrait=portrait,
         detector_model=detector_model,
+        restore_models=facerestore_models(),
         facefix_megapixels=float(data.get("facefix_megapixels", 1.25)),
         pictures=candidate_pictures(meta),
         faces=faces_summary,
@@ -539,9 +854,14 @@ def preview(data):
     )
 
 
-def _normalize_targets(data):
+def _normalize_targets(data, engine="h3"):
     raw_targets = data.get("targets")
     if raw_targets is None:
+        if engine == "restore":
+            strength = float(data.get("strength", data.get("denoise", 0.75)))
+            if not (0.10 <= strength <= 1.00):
+                raise ValueError("人脸复原强度须在 0.10 到 1.00 之间。")
+            return [dict(face_id=1, portrait="", denoise=strength, strength=strength)]
         return [dict(
             face_id=1,
             portrait=(data.get("portrait") or "").strip(),
@@ -560,13 +880,19 @@ def _normalize_targets(data):
         if face_id in seen:
             continue
         seen.add(face_id)
-        denoise = float(item.get("denoise", 0.30))
-        if not (0.05 <= denoise <= 0.85):
-            raise ValueError(f"人物 #{face_id} 重绘强度须在 0.05 到 0.85 之间。")
-        portrait = (item.get("portrait") or "").strip()
-        if portrait:
-            input_path(Path(folder_paths.get_input_directory()), portrait)
-        cleaned.append(dict(face_id=face_id, portrait=portrait, denoise=denoise))
+        if engine == "restore":
+            strength = float(item.get("strength", item.get("denoise", 0.75)))
+            if not (0.10 <= strength <= 1.00):
+                raise ValueError(f"人物 #{face_id} 复原强度须在 0.10 到 1.00 之间。")
+            cleaned.append(dict(face_id=face_id, portrait="", denoise=strength, strength=strength))
+        else:
+            denoise = float(item.get("denoise", 0.30))
+            if not (0.05 <= denoise <= 0.85):
+                raise ValueError(f"人物 #{face_id} 重绘强度须在 0.05 到 0.85 之间。")
+            portrait = (item.get("portrait") or "").strip()
+            if portrait:
+                input_path(Path(folder_paths.get_input_directory()), portrait)
+            cleaned.append(dict(face_id=face_id, portrait=portrait, denoise=denoise))
     return cleaned
 
 
@@ -575,10 +901,15 @@ def run_facefix(data, report):
     from . import catalog, existing, info, preview_settings, project_dir, save_json
     from .maintenance import ensure
 
+    engine = (data.get("engine") or "h3").strip().lower()
+    if engine not in ("h3", "restore"):
+        raise ValueError("engine 仅支持 h3 或 restore。")
+
     reg = nodes.NODE_CLASS_MAPPINGS
-    for req_node in ("MieTelaH3Canvas", "MieTelaRef2VASamplerV2"):
-        if req_node not in reg:
-            raise ValueError("缺少 Mie-Tela 0.26.1 修脸节点，请更新 ComfyUI-Mie-Tela 至 0.26.1 并重启 ComfyUI。")
+    if engine == "h3":
+        for req_node in ("MieTelaH3Canvas", "MieTelaRef2VASamplerV2"):
+            if req_node not in reg:
+                raise ValueError("缺少 Mie-Tela 0.26.1 修脸节点，请更新 ComfyUI-Mie-Tela 至 0.26.1 并重启 ComfyUI。")
 
     project = identifier(data["project"])
     shot = identifier(data["shot"])
@@ -588,12 +919,23 @@ def run_facefix(data, report):
     resolution = data.get("resolution", "1x")
     if resolution not in ("1x", "2x"):
         raise ValueError("resolution 仅支持 1x 或 2x。")
-    targets = _normalize_targets(data)
+    targets = _normalize_targets(data, engine=engine)
     models = yolo_bbox_models()
     if not models:
         raise ValueError("未找到人脸检测模型，请将 face_yolov8n.pt 或 face_yolov8m.pt 放入 ComfyUI/models/ultralytics/bbox/。")
     detector_model = data.get("detector_model", "") or next((m for m in models if "yolov8m" in m.lower()), models[0])
     facefix_mp = float(data.get("facefix_megapixels", 1.25))
+
+    restore_model_name = ""
+    restore_model_path = None
+    if engine == "restore":
+        available_restore = facerestore_models()
+        if not available_restore:
+            raise ValueError(
+                "未找到人脸复原模型，请将 GFPGANv1.4.pth / RestoreFormer.pth / codeformer.onnx 放入 models/facerestore_models/ 目录。"
+            )
+        restore_model_name = (data.get("restore_model") or "").strip() or available_restore[0]
+        restore_model_path = _resolve_facerestore_model(restore_model_name)
 
     root = project_dir(project)
     db = catalog(root)
@@ -605,41 +947,57 @@ def run_facefix(data, report):
     n, h, w = meta["frames"], meta["height"], meta["width"]
     is_2x = resolution == "2x"
     work_w, work_h = (w * 2, h * 2) if is_2x else (w, h)
-    if work_w % 32 or work_h % 32:
+    if engine == "h3" and (work_w % 32 or work_h % 32):
         raise ValueError(f"FaceFix 需要宽高均为 32 的倍数，当前为 {work_w}×{work_h}。")
 
-    model_cfg = data.get("models") or meta.get("models") or {}
-    settings = preview_settings(model_cfg, data.get("loras") or [])
-    model = {k: settings[k] for k in ("checkpoint", "text_encoder", "video_vae", "audio_vae")}
-    model["lora_stack"] = settings.get("lora_stack")
-    plato_key = settings.get("plato_key")
-    if plato_key and plato_key != "none":
-        model["plato_key"] = plato_key
+    model = None
+    if engine == "h3":
+        model_cfg = data.get("models") or meta.get("models") or {}
+        settings = preview_settings(model_cfg, data.get("loras") or [])
+        model = {k: settings[k] for k in ("checkpoint", "text_encoder", "video_vae", "audio_vae")}
+        model["lora_stack"] = settings.get("lora_stack")
+        plato_key = settings.get("plato_key")
+        if plato_key and plato_key != "none":
+            model["plato_key"] = plato_key
 
     ensure(source)
     started = time.monotonic()
 
     if is_2x:
         hd_movie = source / shot_hd.FILE
-        need_upscale = True
-        if hd_movie.is_file():
-            shot_hd.check_movie(hd_movie, meta)
-            need_upscale = False
-        if need_upscale:
+        hd_base = source / HD_BASE_FILE
+        use_base = False
+        if hd_base.is_file():
+            try:
+                shot_hd.check_movie(hd_base, meta)
+                use_base = True
+            except ValueError:
+                use_base = False
+        if not use_base and hd_movie.is_file() and not (source / HD_FACEFIX_META).is_file():
+            try:
+                shot_hd.check_movie(hd_movie, meta)
+                with tempfile.TemporaryDirectory(dir=source) as tmp:
+                    tmp_base = Path(tmp) / HD_BASE_FILE
+                    shutil.copyfile(hd_movie, tmp_base)
+                    os.replace(tmp_base, hd_base)
+                use_base = True
+            except ValueError:
+                use_base = False
+        if not use_base:
             report("先执行 RelayVSR 2× 放大", shot)
             enhance = upscale.load()
             try:
                 with tempfile.TemporaryDirectory(dir=source) as tmp:
-                    out = Path(tmp) / shot_hd.FILE
+                    out = Path(tmp) / HD_BASE_FILE
                     media.export_mp4([source], out, upscale=enhance)
                     shot_hd.check_movie(out, meta)
                     model_management.throw_exception_if_processing_interrupted()
-                    out.rename(hd_movie)
+                    os.replace(out, hd_base)
             finally:
                 del enhance
                 segment._release_comfy_vram()
         report("读取 2× 高清画面", shot)
-        working_u8 = _read_video_rgb_uint8(hd_movie, n, work_h, work_w)
+        working_u8 = _read_video_rgb_uint8(hd_base, n, work_h, work_w)
     else:
         arr = np.load(source / "frames.npy", mmap_mode="r")
         if tuple(arr.shape) != (n, h, w, 3):
@@ -656,9 +1014,19 @@ def run_facefix(data, report):
         min_face=DEFAULT_MIN_FACE,
         max_gap=MAX_TRACK_GAP,
         interp_gap=MAX_INTERP_GAP,
+        smoothing=7 if engine == "restore" else 5,
         sample_step=1,
     )
     tracks_by_id = {t["id"]: t for t in tracks}
+
+    # Preload & auto-crop portrait references using the same CPU YOLO detector before freeing it.
+    portrait_imgs = {}
+    if engine == "h3":
+        for t in targets:
+            p_rel = t["portrait"]
+            if p_rel and p_rel not in portrait_imgs:
+                portrait_imgs[p_rel] = load_portrait(p_rel, max_mp=1.0, detector=detector, auto_crop=True)
+
     del detector
     if segment.is_low_vram():
         segment._release_comfy_vram()
@@ -666,83 +1034,101 @@ def run_facefix(data, report):
         if t["face_id"] not in tracks_by_id:
             raise ValueError(f"未找到人物 #{t['face_id']} 的连续人脸轨迹，请重新打开修脸窗口核对。")
 
-    seed = int((meta.get("shot_plan") or {}).get("seed", 66))
-    low_vram = segment.is_low_vram()
-    grow_px, feather_px = (4, 8) if is_2x else (2, 4)
+    applied_mps = {}
+    if engine == "restore":
+        report(f"加载复原模型 {restore_model_name}", shot)
+        restorer = _FaceRestorer(restore_model_path)
+        try:
+            for idx, t in enumerate(targets, 1):
+                model_management.throw_exception_if_processing_interrupted()
+                face_id = t["face_id"]
+                t_strength = float(t.get("strength", t.get("denoise", 0.75)))
+                report(f"极速复原{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)})", shot)
+                _, weights = _build_track_mask_and_weights(tracks_by_id[face_id]["path"], work_h, work_w, margin=0.10)
+                _apply_fast_restore_track(working_u8, tracks_by_id[face_id]["path"], weights, restorer, strength=t_strength)
+        finally:
+            restorer.close()
+    else:
+        seed = int((meta.get("shot_plan") or {}).get("seed", 66))
+        low_vram = segment.is_low_vram()
+        grow_px, feather_px = (4, 8) if is_2x else (2, 4)
 
-    with tempfile.TemporaryDirectory(dir=source) as work_tmp:
-        tmp_mkv = Path(work_tmp) / "canvas_src.mkv"
-        for idx, t in enumerate(targets, 1):
-            model_management.throw_exception_if_processing_interrupted()
-            face_id = t["face_id"]
-            t_denoise = t["denoise"]
-            t_portrait = t["portrait"]
-            report(f"局部修脸{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)})", shot)
-            mask, weights = _build_track_mask_and_weights(tracks_by_id[face_id]["path"], work_h, work_w, margin=0.10)
-            _write_temp_ffv1_mkv(working_u8, tmp_mkv, work_w, work_h)
-            canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
-            canvas = reg["MieTelaH3Canvas"].execute(
-                source=canvas_source,
-                mask=mask,
-                denoise=t_denoise,
-                diff_diffusion="auto",
-                facefix=True,
-                invert=False,
-                grow=grow_px,
-                feather=feather_px,
-                frame_policy="Pad Last Frame & Trim",
-                facefix_megapixels=facefix_mp,
-            ).args[0]
+        with tempfile.TemporaryDirectory(dir=source) as work_tmp:
+            tmp_mkv = Path(work_tmp) / "canvas_src.mkv"
+            for idx, t in enumerate(targets, 1):
+                model_management.throw_exception_if_processing_interrupted()
+                face_id = t["face_id"]
+                t_denoise = t["denoise"]
+                t_portrait = t["portrait"]
+                track_path = tracks_by_id[face_id]["path"]
+                eff_mp = _adaptive_facefix_mp(track_path, work_w, work_h, requested_mp=facefix_mp)
+                applied_mps[str(face_id)] = eff_mp
+                report(f"局部修脸{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)}) · {eff_mp:.2f}MP", shot)
+                mask, weights = _build_track_mask_and_weights(track_path, work_h, work_w, margin=0.10)
+                _write_temp_ffv1_mkv(working_u8, tmp_mkv, work_w, work_h)
+                canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
+                canvas = reg["MieTelaH3Canvas"].execute(
+                    source=canvas_source,
+                    mask=mask,
+                    denoise=t_denoise,
+                    diff_diffusion="auto",
+                    facefix=True,
+                    invert=False,
+                    grow=grow_px,
+                    feather=feather_px,
+                    frame_policy="Pad Last Frame & Trim",
+                    facefix_megapixels=eff_mp,
+                ).args[0]
 
-            refs = {"canvas": canvas}
-            if t_portrait:
-                portrait_img = load_portrait(t_portrait, max_mp=1.0)
-                refs["reference_images"] = {"ref_image_0": portrait_img}
-                prompt = (
-                    "Restore and refine the face of the person from <Picture 1>, "
-                    "keeping exact expression, lip sync, lighting, and camera angle."
-                )
-            else:
-                prompt = (
-                    "Restore crisp, natural facial details while preserving exact expression, "
-                    "lip sync, lighting, and camera angle."
-                )
+                refs = {"canvas": canvas}
+                if t_portrait:
+                    refs["reference_images"] = {"ref_image_0": portrait_imgs[t_portrait]}
+                    prompt = (
+                        "Use <Picture 1> as the identity reference for the person in the video. "
+                        "Restore natural facial detail while keeping the original head pose, expression, "
+                        "blinking, lip movements, hairstyle and lighting. Keep the background and clothing unchanged."
+                    )
+                else:
+                    prompt = (
+                        "Restore natural facial detail. Preserve the original expression, eye shape, "
+                        "blinking, lip movements, skin texture, hairstyle and lighting."
+                    )
 
-            opts = {"attention_mode": "spark", "residency_policy": "Release After Run"}
-            if low_vram:
-                opts["custom_vram_budget"] = "4800mb"
-                segment._release_comfy_vram()
-                segment._fit_low_vram_budget(opts, continuation=False, user_options=None)
-            elif torch.cuda.is_available() and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 12 * 1024**3:
-                opts["custom_vram_budget"] = "8gb"
+                opts = {"attention_mode": "spark", "residency_policy": "Release After Run"}
+                if low_vram:
+                    opts["custom_vram_budget"] = "4800mb"
+                    segment._release_comfy_vram()
+                    segment._fit_low_vram_budget(opts, continuation=False, user_options=None)
+                elif torch.cuda.is_available() and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory <= 12 * 1024**3:
+                    opts["custom_vram_budget"] = "8gb"
 
-            sampler_out = reg["MieTelaRef2VASamplerV2"].execute(
-                model=model,
-                prompt=prompt,
-                start_from="empty latent",
-                seed=seed + idx - 1,
-                steps=6,
-                sampler="pika_6",
-                denoise=1.0,
-                references=refs,
-                options=opts,
-                audio_mode="none",
-            ).args
-            repaired = sampler_out[2]
-            if not isinstance(repaired, torch.Tensor):
-                msg = getattr(repaired, "message", None) or f"采样器未返回修脸画面（{type(repaired).__name__}）。"
-                raise RuntimeError(msg)
-            repaired = repaired.detach().cpu()
+                sampler_out = reg["MieTelaRef2VASamplerV2"].execute(
+                    model=model,
+                    prompt=prompt,
+                    start_from="empty latent",
+                    seed=seed + idx - 1,
+                    steps=6,
+                    sampler="pika_6",
+                    denoise=1.0,
+                    references=refs,
+                    options=opts,
+                    audio_mode="none",
+                ).args
+                repaired = sampler_out[2]
+                if not isinstance(repaired, torch.Tensor):
+                    msg = getattr(repaired, "message", None) or f"采样器未返回修脸画面（{type(repaired).__name__}）。"
+                    raise RuntimeError(msg)
+                repaired = repaired.detach().cpu()
 
-            if tuple(repaired.shape) != (n, work_h, work_w, 3):
-                raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, work_h, work_w, 3)}")
+                if tuple(repaired.shape) != (n, work_h, work_w, 3):
+                    raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, work_h, work_w, 3)}")
 
-            model_management.throw_exception_if_processing_interrupted()
-            report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
-            _blend_repaired_inplace(working_u8, repaired, weights)
-            del repaired, mask, canvas, canvas_source
-            if low_vram:
-                segment._release_comfy_vram()
+                model_management.throw_exception_if_processing_interrupted()
+                report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
+                _blend_repaired_inplace(working_u8, repaired, weights)
+                del repaired, mask, canvas, canvas_source
+                if low_vram:
+                    segment._release_comfy_vram()
 
     if is_2x:
         report("保存 2× 高清修脸版", shot)
@@ -756,6 +1142,8 @@ def run_facefix(data, report):
         save_json(source / HD_FACEFIX_META, dict(
             shot=shot,
             version=version,
+            engine=engine,
+            restore_model=restore_model_name or None,
             resolution="2x",
             width=work_w,
             height=work_h,
@@ -763,6 +1151,7 @@ def run_facefix(data, report):
             targets=targets,
             detector_model=detector_model,
             facefix_megapixels=facefix_mp,
+            applied_megapixels=applied_mps or None,
             total_seconds=round(time.monotonic() - started, 3),
             updated=time.time(),
         ))
@@ -782,11 +1171,14 @@ def run_facefix(data, report):
         report("保存修脸版", shot)
         media.export_mp4([stage], stage / "shot.mp4")
         ff_opts = dict(
+            engine=engine,
+            restore_model=restore_model_name or None,
             targets=targets,
             detector_model=detector_model,
             facefix_megapixels=facefix_mp,
+            applied_megapixels=applied_mps or None,
         )
-        key = json.dumps(["facefix-v2", shot, version, ff_opts], sort_keys=True)
+        key = json.dumps(["facefix-v3", shot, version, ff_opts], sort_keys=True)
         new_meta = dict(meta)
         new_meta.update(
             version=number,

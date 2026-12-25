@@ -632,7 +632,11 @@ if getattr(PromptServer,"instance",None) is not None:
 
     @PromptServer.instance.routes.get("/tela-director/assets-catalog")
     async def director_assets_catalog(request):
-        return web.json_response(dict(refmods=refmod_list(), yolo_models=shot_facefix.yolo_bbox_models()))
+        return web.json_response(dict(
+            refmods=refmod_list(),
+            yolo_models=shot_facefix.yolo_bbox_models(),
+            restore_models=shot_facefix.facerestore_models(),
+        ))
 
     @PromptServer.instance.routes.post("/tela-director/facefix-plan")
     async def director_facefix_preview(request):
