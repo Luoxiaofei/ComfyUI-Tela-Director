@@ -57,18 +57,29 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
     async function openFaceFixModal(item){
         const version=Number(item.label.slice(1));
         if(!version)return;
-        const modal=element("dialog");modal.className="director-review";
-        modal.style.maxWidth="680px";
-        const mh=element("header"),mt=element("h2",`多人局部修脸 FaceFix · ${item.shot} ${item.label}`);
+        const modal=element("dialog");modal.className="director-review facefix-modal";
+        modal.style.cssText="width:min(1080px,94vw);max-width:94vw;max-height:88vh;overflow:hidden;padding:18px 20px;";
+        const shell=element("div");
+        shell.className="ff-shell";
+        shell.style.cssText="display:flex;flex-direction:column;gap:12px;max-height:calc(88vh - 36px);overflow:hidden;";
+        const mh=element("header");
+        mh.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex:0 0 auto;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,.1);";
+        const mt=element("h2",`多人局部修脸 FaceFix · ${item.shot} ${item.label}`);
+        mt.style.cssText="margin:0;font-size:16px;";
+        const headRight=element("div");
+        headRight.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+        const detLabel=element("small","检测模型");detLabel.style.color="#9fb0c6";
+        const detSel=element("select");detSel.style.cssText="width:auto;min-width:170px;";
         const mc=element("button","取消");mc.type="button";mc.onclick=()=>modal.close();
-        mh.append(mt,mc);
-        const bodyWrap=element("div");bodyWrap.style.cssText="display:grid;gap:12px;padding:12px 0;";
-        const detRow=element("label");detRow.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-        const detSel=element("select");detSel.style.flex="1";
-        detRow.append(element("span","人脸检测模型"),detSel);
-        const content=element("div");content.style.cssText="display:grid;gap:10px;";
-        bodyWrap.append(detRow,content);
-        modal.append(mh,bodyWrap);article.append(modal);
+        headRight.append(detLabel,detSel,mc);
+        mh.append(mt,headRight);
+        const content=element("div");
+        content.style.cssText="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;";
+        const foot=element("footer");
+        foot.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex:0 0 auto;padding-top:10px;border-top:1px solid rgba(255,255,255,.1);";
+        foot.hidden=true;
+        shell.append(mh,content,foot);
+        modal.append(shell);article.append(modal);
         modal.onclose=()=>modal.remove();
         modal.showModal();
         let catalog={yolo_models:[]};
@@ -80,6 +91,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
             detSel.append(Object.assign(element("option",m),{value:m}));
         }
         async function loadPlan(selectedModel){
+            foot.hidden=true;foot.replaceChildren();
             content.replaceChildren(element("small","正在检测镜头中的人物并生成编号预览图…"));
             try{
                 const planRes=await api.fetchApi("/tela-director/facefix-plan",{
@@ -96,37 +108,62 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 if(!modal.open)return;
                 content.replaceChildren();
                 const faces=plan.faces||[];
-                if(plan.preview_image){
-                    const prevBox=element("div");prevBox.style.cssText="display:grid;gap:4px;justify-items:center;background:rgba(0,0,0,.28);padding:8px;border-radius:6px;";
-                    const img=element("img");img.src=plan.preview_image;img.alt="人脸编号预览";
-                    img.style.cssText="max-height:260px;max-width:100%;object-fit:contain;border-radius:4px;";
-                    prevBox.append(img,element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张持续人脸（按从左到右编号）`));
-                    content.append(prevBox);
-                }
                 if(!faces.length){
                     content.append(element("p","未检测到可稳定跟踪的人脸。可以尝试切换更强的人脸检测模型（如 face_yolov8m.pt）。"));
                     return;
                 }
+                const grid=element("div");
+                grid.style.cssText="display:grid;grid-template-columns:minmax(270px,360px) minmax(0,1fr);gap:18px;flex:1;min-height:0;overflow:hidden;align-items:stretch;";
+                const previewCol=element("div");
+                previewCol.style.cssText="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:#11151c;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;min-height:0;overflow:hidden;";
+                if(plan.preview_image){
+                    const img=element("img");img.src=plan.preview_image;img.alt="人脸编号预览";
+                    img.style.cssText="max-height:58vh;max-width:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;display:block;cursor:zoom-in;";
+                    img.onclick=()=>{
+                        const d=element("dialog"),h=element("header"),st=element("div"),full=element("img"),cl=element("button","×");
+                        d.className="lightbox";cl.type="button";cl.onclick=()=>d.close();
+                        h.append(element("strong",`人脸编号预览 · 第 ${plan.preview_frame} 帧`),cl);
+                        st.className="preview-stage";full.src=plan.preview_image;full.alt="人脸编号预览";
+                        st.append(full);d.append(h,st);article.append(d);
+                        d.onclick=e=>{if(e.target===d){const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();}};
+                        d.onclose=()=>d.remove();d.showModal();
+                    };
+                    previewCol.append(img);
+                }
+                const cap=element("small",`第 ${plan.preview_frame} 帧 · 检测到 ${faces.length} 张人脸（从左到右编号）`);
+                cap.style.cssText="color:#9fb0c6;font-size:12px;text-align:center;";
+                previewCol.append(cap);
+
+                const rightCol=element("div");
+                rightCol.style.cssText="display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;padding-right:4px;";
                 const rowsState=[];
-                const listBox=element("div");listBox.style.cssText="display:grid;gap:8px;";
+                const footInfo=element("small",`${item.shot} ${item.label} · ${plan.size} · ${plan.frames} 帧 · 按勾选顺序逐人修脸，原音轨与母版不变`);
+                footInfo.style.cssText="color:#9fb0c6;font-size:12px;";
+                const go=element("button","确认提交修脸");go.type="button";
+                go.style.cssText="background:#2c5048;border-color:#477c6b;color:#eefbf6;padding:8px 18px;font-weight:600;border-radius:6px;white-space:nowrap;cursor:pointer;";
                 const updateBtn=()=>{
                     const count=rowsState.filter(r=>r.check.checked).length;
                     go.disabled=count===0;
+                    go.style.opacity=count?"1":"0.45";
                     go.textContent=count?`确认提交修脸（已选 ${count} 人）`:"请至少勾选 1 位人物";
                 };
                 for(const face of faces){
+                    const color=face.color||"#2ed573";
                     const card=element("div");
-                    card.style.cssText="display:grid;gap:8px;padding:10px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);";
+                    card.style.cssText=`display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:10px;background:#222833;border:1px solid rgba(255,255,255,.1);border-left:3px solid ${color};`;
                     const topRow=element("div");
-                    topRow.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-                    const head=element("label");head.style.cssText="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;";
+                    topRow.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;";
+                    const head=element("div");
+                    head.style.cssText="display:flex;align-items:center;gap:8px;flex:0 0 auto;";
                     const check=element("input");check.type="checkbox";check.checked=true;
+                    check.style.cssText=`width:16px;height:16px;margin:0;flex:0 0 auto;cursor:pointer;accent-color:${color};`;
                     const badge=element("strong",`#${face.id} ${face.pos_label}`);
-                    badge.style.color=face.color||"#2ed573";
+                    badge.style.cssText=`color:${color};font-size:14px;font-weight:700;cursor:pointer;`;
+                    badge.onclick=()=>{check.checked=!check.checked;updateBtn();};
                     const metaTxt=element("small",`${face.bw}×${face.bh}px · ${Math.round((face.avg_conf||0)*100)}%`);
-                    metaTxt.style.opacity="0.75";
+                    metaTxt.style.cssText="color:#97a8bd;font-size:12px;";
                     head.append(check,badge,metaTxt);
-                    const denSel=element("select");denSel.style.minWidth="0";
+                    const denSel=element("select");denSel.style.cssText="width:auto;min-width:210px;flex:0 0 auto;";
                     for(const [v,t] of [
                         ["0.3","0.30 · 微修保表情（1步）"],
                         ["0.4","0.40 · 中等修脸"],
@@ -141,25 +178,30 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     const candidates=[...(plan.pictures||[])];
 
                     const selBar=element("div");
-                    selBar.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+                    selBar.style.cssText="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px;";
                     const thumbWrap=element("div");
-                    thumbWrap.style.cssText="width:44px;height:44px;border-radius:4px;overflow:hidden;flex:0 0 44px;display:grid;place-items:center;background:rgba(0,0,0,.25);border:1px dashed rgba(255,255,255,.25);font-size:11px;color:rgba(255,255,255,.55);";
+                    thumbWrap.style.cssText="width:48px;height:48px;border-radius:6px;overflow:hidden;flex:0 0 48px;display:grid;place-items:center;background:rgba(0,0,0,.25);border:1px dashed rgba(255,255,255,.25);font-size:11px;color:rgba(255,255,255,.55);";
+                    const textWrap=element("div");
+                    textWrap.style.cssText="flex:1;min-width:120px;display:flex;flex-direction:column;gap:2px;overflow:hidden;";
+                    const subHint=element("small","引导人物参考图");
+                    subHint.style.cssText="color:#8ea0b8;font-size:11px;";
                     const fileText=element("span","不带人物图（自然清晰化）");
-                    fileText.style.cssText="flex:1;min-width:120px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                    fileText.style.cssText="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                    textWrap.append(subHint,fileText);
                     const libBtn=element("button","素材库…");libBtn.type="button";
                     const upBtn=element("button","上传本地图…");upBtn.type="button";
                     const clearBtn=element("button","不带图");clearBtn.type="button";clearBtn.hidden=true;
-                    selBar.append(thumbWrap,fileText,libBtn,upBtn,clearBtn);
+                    selBar.append(thumbWrap,textWrap,libBtn,upBtn,clearBtn);
 
                     const strip=element("div");
-                    strip.style.cssText="display:flex;gap:6px;flex-wrap:wrap;align-items:center;";
+                    strip.style.cssText="display:flex;gap:8px;flex-wrap:wrap;align-items:center;";
 
                     function renderStrip(){
                         strip.replaceChildren();
                         for(const p of candidates){
                             const b=element("button");b.type="button";b.title=p;
                             const active=rowState.portrait===p;
-                            b.style.cssText=`width:48px;height:48px;padding:0;border-radius:4px;overflow:hidden;cursor:pointer;background:rgba(0,0,0,.3);border:1px solid ${active?(face.color||"#2ed573"):"rgba(255,255,255,.15)"};outline:${active?`2px solid ${face.color||"#2ed573"}`:"none"};outline-offset:1px;`;
+                            b.style.cssText=`width:56px;height:56px;padding:0;border-radius:6px;overflow:hidden;cursor:pointer;background:rgba(0,0,0,.3);border:1px solid ${active?color:"rgba(255,255,255,.15)"};outline:${active?`2px solid ${color}`:"none"};outline-offset:1px;`;
                             const im=element("img");im.src=mediaUrl("input",p);im.loading="lazy";im.alt=p.split("/").pop();
                             im.style.cssText="width:100%;height:100%;object-fit:cover;display:block;";
                             b.append(im);
@@ -177,7 +219,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                             im.style.cssText="width:100%;height:100%;object-fit:cover;cursor:zoom-in;display:block;";
                             im.onclick=()=>previewPortrait(article,rowState.portrait);
                             thumbWrap.style.borderStyle="solid";
-                            thumbWrap.style.borderColor=face.color||"#2ed573";
+                            thumbWrap.style.borderColor=color;
                             thumbWrap.replaceChildren(im);
                             const name=rowState.portrait.replaceAll("\\","/").split("/").pop();
                             fileText.textContent=name;fileText.title=rowState.portrait;
@@ -213,13 +255,11 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
 
                     setPortrait("");
                     card.append(topRow,selBar,strip);
-                    listBox.append(card);
+                    rightCol.append(card);
                     rowsState.push(rowState);
                 }
-                content.append(listBox);
-                content.append(element("small",`目标版本：${item.shot} ${item.label}（${plan.size}，${plan.frames} 帧）。将按勾选顺序逐人局部修脸并贴回原画，保存为新「修脸版」，原音轨、接缝与母版保持不变。`));
-                const foot=element("nav");foot.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
-                const go=element("button","确认提交修脸");go.type="button";
+                grid.append(previewCol,rightCol);
+                content.append(grid);
                 go.onclick=async()=>{
                     const targets=rowsState.filter(r=>r.check.checked).map(r=>({
                         face_id:r.face_id,
@@ -237,7 +277,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         modal.close();dialog.close();
                     }catch(err){updateBtn();alert(err.message);}
                 };
-                foot.append(go);content.append(foot);
+                foot.replaceChildren(footInfo,go);
+                foot.hidden=false;
                 updateBtn();
             }catch(err){
                 content.replaceChildren(element("p","检测失败："+err.message));
