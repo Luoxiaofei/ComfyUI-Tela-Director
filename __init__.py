@@ -636,6 +636,9 @@ if getattr(PromptServer,"instance",None) is not None:
             refmods=refmod_list(),
             yolo_models=shot_facefix.yolo_bbox_models(),
             restore_models=shot_facefix.facerestore_models(),
+            sam3_models=shot_facefix.sam3_models(),
+            vosr2_models=shot_facefix.vosr2_models(),
+            has_mvex=shot_facefix.has_mvex(),
         ))
 
     @PromptServer.instance.routes.post("/tela-director/facefix-plan")

@@ -83,6 +83,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
 
         let engineValue="h3";
         let resValue=item.hd_facefix?"2x":"1x";
+        let trackerValue="yolo";
+        let cropModeValue="mvex_zoomed";
 
         const ctrlBar=element("div");ctrlBar.className="ff-controls";
         const engGroup=element("div");engGroup.className="ff-ctrl-group";
@@ -117,6 +119,23 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         }
         resGroup.append(resSegModal);
 
+        const trkGroup=element("div");trkGroup.className="ff-ctrl-group";trkGroup.hidden=true;
+        trkGroup.append(element("small","追踪"));
+        const trkSeg=element("div");trkSeg.className="ff-seg";
+        const trkBtns={};
+        for(const [v,t] of [["yolo","YOLO 极速"],["sam3","SAM3 双向"]]){
+            const b=element("button",t);b.type="button";b.setAttribute("aria-pressed",String(v===trackerValue));
+            b.onclick=()=>{
+                if(trackerValue===v)return;
+                trackerValue=v;
+                for(const [k,node] of Object.entries(trkBtns))node.setAttribute("aria-pressed",String(k===v));
+                syncCtrlVisibility();
+                loadPlan(detSel.value);
+            };
+            trkBtns[v]=b;trkSeg.append(b);
+        }
+        trkGroup.append(trkSeg);
+
         const rmGroup=element("div");rmGroup.className="ff-ctrl-group";rmGroup.hidden=true;
         rmGroup.append(element("small","复原模型"));
         const rmSel=element("select");
@@ -127,7 +146,36 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         const detSel=element("select");
         detGroup.append(detSel);
 
-        ctrlBar.append(engGroup,resGroup,rmGroup,detGroup);
+        const sam3Group=element("div");sam3Group.className="ff-ctrl-group";sam3Group.hidden=true;
+        const sam3Sel=element("select");sam3Sel.hidden=true;
+        const sam3PromptInput=element("input");sam3PromptInput.type="text";sam3PromptInput.value="face";
+        sam3PromptInput.placeholder="face 或英文人物描述";sam3PromptInput.className="ff-prompt-input";
+        sam3PromptInput.setAttribute("aria-label","SAM3 追踪提示词");
+        const sam3BiLabel=element("label");sam3BiLabel.className="ff-toggle";
+        const sam3BiCheck=element("input");sam3BiCheck.type="checkbox";sam3BiCheck.checked=true;
+        sam3BiLabel.append(sam3BiCheck,document.createTextNode("双向"));
+        const sam3RunBtn=element("button","重新检测");sam3RunBtn.type="button";sam3RunBtn.className="ff-redetect";
+        sam3RunBtn.onclick=()=>loadPlan(detSel.value);
+        sam3PromptInput.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();loadPlan(detSel.value);}};
+        sam3Group.append(sam3Sel,sam3PromptInput,sam3BiLabel,sam3RunBtn);
+
+        const cropGroup=element("div");cropGroup.className="ff-ctrl-group";cropGroup.hidden=true;
+        cropGroup.append(element("small","裁切"));
+        const cropSel=element("select");
+        for(const [v,t] of [["mvex_zoomed","MVEx 动态跟焦"],["tela_static","Tela 静态裁切"]]){
+            cropSel.append(Object.assign(element("option",t),{value:v}));
+        }
+        cropSel.value=cropModeValue;
+        cropSel.onchange=()=>{cropModeValue=cropSel.value;};
+        cropGroup.append(cropSel);
+
+        const vosrGroup=element("div");vosrGroup.className="ff-ctrl-group";vosrGroup.hidden=true;
+        const vosrLabel=element("label");vosrLabel.className="ff-toggle";
+        const vosrCheck=element("input");vosrCheck.type="checkbox";vosrCheck.checked=false;
+        vosrLabel.append(vosrCheck,document.createTextNode("VOSR2 肤质精修"));
+        vosrGroup.append(vosrLabel);
+
+        ctrlBar.append(engGroup,resGroup,trkGroup,rmGroup,detGroup,sam3Group,cropGroup,vosrGroup);
 
         const content=element("div");content.className="ff-content";
         const foot=element("footer");foot.className="ff-foot";foot.hidden=true;
@@ -137,7 +185,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         modal.onclose=()=>modal.remove();
         modal.showModal();
 
-        let catalog={yolo_models:[],restore_models:[]};
+        let catalog={yolo_models:[],restore_models:[],sam3_models:[],vosr2_models:[],has_mvex:false};
         try{
             const catRes=await api.fetchApi("/tela-director/assets-catalog",{cache:"no-store"});
             if(catRes.ok)catalog=await catRes.json();
@@ -145,24 +193,50 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         for(const m of (catalog.yolo_models||[])){
             detSel.append(Object.assign(element("option",m),{value:m}));
         }
+        function syncSelect(sel,list){
+            const prev=sel.value;
+            sel.replaceChildren();
+            for(const m of list)sel.append(Object.assign(element("option",m),{value:m}));
+            if(prev&&list.includes(prev))sel.value=prev;
+        }
+        syncSelect(sam3Sel,catalog.sam3_models||[]);
+        if(!(catalog.has_mvex)){
+            cropModeValue="tela_static";
+            cropSel.value="tela_static";
+        }
+
+        function syncCtrlVisibility(plan){
+            const sam3List=plan?.sam3_models||catalog.sam3_models||[];
+            const vosrList=plan?.vosr2_models||catalog.vosr2_models||[];
+            const mvexOk=plan?.has_mvex??catalog.has_mvex;
+            const restoreModels=plan?.restore_models||catalog.restore_models||[];
+            const isRestore=engineValue==="restore";
+            const isSam3=trackerValue==="sam3";
+            trkGroup.hidden=!sam3List.length;
+            sam3Sel.hidden=sam3List.length<=1;
+            detGroup.hidden=isSam3;
+            sam3Group.hidden=!isSam3;
+            rmGroup.hidden=!isRestore||!restoreModels.length;
+            cropGroup.hidden=isRestore||!mvexOk;
+            vosrGroup.hidden=isRestore||!vosrList.length;
+        }
+        syncCtrlVisibility(null);
 
         let currentPlan=null;
         function syncRestoreModels(list){
-            const prev=rmSel.value;
-            rmSel.replaceChildren();
-            for(const m of list){
-                rmSel.append(Object.assign(element("option",m),{value:m}));
-            }
-            if(prev&&list.includes(prev))rmSel.value=prev;
+            syncSelect(rmSel,list);
         }
         syncRestoreModels(catalog.restore_models||[]);
 
         function renderPlan(plan){
             if(!modal.open||!plan)return;
             const restoreModels=plan.restore_models||catalog.restore_models||[];
+            const sam3List=plan.sam3_models||catalog.sam3_models||[];
+            const vosrList=plan.vosr2_models||catalog.vosr2_models||[];
             syncRestoreModels(restoreModels);
+            syncSelect(sam3Sel,sam3List);
             const isRestore=engineValue==="restore";
-            rmGroup.hidden=!isRestore||!restoreModels.length;
+            syncCtrlVisibility(plan);
 
             content.replaceChildren();
             foot.hidden=true;foot.replaceChildren();
@@ -363,6 +437,13 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     await facefixShot(item.shot,version,{
                         targets,
                         engine:engineValue,
+                        tracker:trackerValue,
+                        sam3_model:sam3Sel.value,
+                        sam3_prompt:sam3PromptInput.value.trim()||"face",
+                        sam3_bidirectional:sam3BiCheck.checked,
+                        crop_mode:isRestore?undefined:cropModeValue,
+                        vosr2_refine:!isRestore&&vosrCheck.checked&&vosrList.length>0,
+                        vosr2_model:vosrList[0]||"",
                         restore_model:rmSel.value,
                         resolution:resValue,
                         detector_model:detSel.value,
@@ -378,12 +459,23 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
 
         async function loadPlan(selectedModel){
             foot.hidden=true;foot.replaceChildren();
-            content.replaceChildren(element("small","正在检测镜头中的人物并生成编号预览图…"));
+            const isSam3=trackerValue==="sam3";
+            content.replaceChildren(element("small",isSam3?`正在运行 SAM3 ${sam3BiCheck.checked?"双向":"正向"}追踪并生成像素遮罩预览…`:"正在检测镜头中的人物并生成编号预览图…"));
             try{
                 const planRes=await api.fetchApi("/tela-director/facefix-plan",{
                     method:"POST",
                     headers:{"Content-Type":"application/json"},
-                    body:JSON.stringify({project,shot:item.shot,version,detector_model:selectedModel||"",resolution:resValue}),
+                    body:JSON.stringify({
+                        project,
+                        shot:item.shot,
+                        version,
+                        detector_model:selectedModel||"",
+                        resolution:resValue,
+                        tracker:trackerValue,
+                        sam3_model:sam3Sel.value||"",
+                        sam3_prompt:sam3PromptInput.value.trim()||"face",
+                        sam3_bidirectional:sam3BiCheck.checked,
+                    }),
                 });
                 if(!planRes.ok)throw Error(await planRes.text());
                 const plan=await planRes.json();

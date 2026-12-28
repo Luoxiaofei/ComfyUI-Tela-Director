@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -103,6 +104,53 @@ def _resolve_facerestore_model(name):
     raise ValueError(
         f"找不到人脸复原模型：{rel}。请将 GFPGANv1.4.pth / RestoreFormer.pth / codeformer.onnx 放入 models/facerestore_models/ 目录。"
     )
+
+
+def has_mvex():
+    reg = nodes.NODE_CLASS_MAPPINGS
+    return "MVEx_SubjectCrop" in reg and "MVEx_SubjectUncrop" in reg
+
+
+def sam3_models():
+    reg = nodes.NODE_CLASS_MAPPINGS
+    if "SAM3_VideoTrack" not in reg or "SAM3_TrackToMask" not in reg:
+        return []
+    try:
+        ckpts = folder_paths.get_filename_list("checkpoints")
+    except Exception:
+        return []
+    return sorted(c for c in ckpts if "sam3" in c.lower())
+
+
+def vosr2_models():
+    reg = nodes.NODE_CLASS_MAPPINGS
+    if "VOSR2ModelLoader" not in reg or "VOSR2Upscale" not in reg:
+        return []
+    roots = []
+    try:
+        roots.extend(folder_paths.get_folder_paths("vosr2"))
+    except Exception:
+        pass
+    roots.append(str(Path(folder_paths.models_dir) / "vosr2"))
+    try:
+        for p in folder_paths.get_folder_paths("upscale_models"):
+            roots.append(str(Path(p).parent / "vosr2"))
+    except Exception:
+        pass
+    seen_dirs = set()
+    found = set()
+    for r in roots:
+        try:
+            d = Path(r).resolve()
+        except OSError:
+            continue
+        if d in seen_dirs or not d.is_dir():
+            continue
+        seen_dirs.add(d)
+        for child in d.iterdir():
+            if child.is_dir() and (child / "args.json").is_file():
+                found.add(child.name)
+    return sorted(found)
 
 
 def has_hd_facefix(take_path, meta):
@@ -387,13 +435,30 @@ def track_faces(
 
 
 def render_preview_data_url(arr, tracks):
-    """Render a JPEG data URL showing the best frame with numbered bounding boxes."""
+    """Render a JPEG data URL showing the best frame with numbered bounding boxes (and SAM3 mask overlay)."""
     if not tracks:
         return "", 0
     candidate_frames = sorted({f for t in tracks for f in t["raw_boxes"].keys()})
     best_idx = max(candidate_frames, key=lambda f: sum(1 for t in tracks if f in t["raw_boxes"])) if candidate_frames else 0
     h, w = arr.shape[1:3]
-    im = Image.fromarray(np.ascontiguousarray(arr[best_idx])).convert("RGB")
+    base_rgb = np.ascontiguousarray(arr[best_idx]).copy()
+    if any("sam_masks" in t for t in tracks):
+        overlay = base_rgb.astype(np.float32)
+        for t in tracks:
+            sam_masks = t.get("sam_masks")
+            fmap = t.get("sam_frame_map")
+            if sam_masks is None or fmap is None or best_idx not in fmap:
+                continue
+            m = sam_masks[fmap[best_idx]]
+            if m.shape != (h, w):
+                m = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+            else:
+                m = m > 0
+            if np.any(m):
+                c = np.asarray(t["rgb_color"], dtype=np.float32)
+                overlay[m] = overlay[m] * 0.65 + c * 0.35
+        base_rgb = np.rint(np.clip(overlay, 0.0, 255.0)).astype(np.uint8)
+    im = Image.fromarray(base_rgb).convert("RGB")
     draw = ImageDraw.Draw(im)
     line_w = max(2, round(max(w, h) / 220))
     for t in tracks:
@@ -451,6 +516,458 @@ def candidate_pictures(meta):
                     seen.add(rel)
                     extras.append(rel)
     return (base + extras)[:60]
+
+
+def _unpack_sam3_objects(track_data):
+    """Unpack SAM3 track_data['packed_masks'] into a CPU bool ndarray [N, N_obj, Hm, Wm]."""
+    from comfy.ldm.sam3.tracker import unpack_masks
+
+    packed = track_data.get("packed_masks")
+    if packed is None:
+        return np.zeros((int(track_data.get("n_frames", 0)), 0, 1, 1), dtype=bool)
+    n_frames = packed.shape[0]
+    chunks = []
+    for i in range(n_frames):
+        unpacked = unpack_masks(packed[i:i + 1].detach().cpu()).numpy().astype(bool)
+        chunks.append(unpacked)
+    return np.concatenate(chunks, axis=0)
+
+
+def _track_faces_sam3(arr_u8, sam3_ckpt, prompt_text="face", bidirectional=True, sample_step=1, max_objects=4, threshold=0.45):
+    """Track one or more faces with SAM3.1 (optional bidirectional forward+backward union)."""
+    reg = nodes.NODE_CLASS_MAPPINGS
+    for req in ("CheckpointLoaderSimple", "CLIPTextEncode", "SAM3_VideoTrack"):
+        if req not in reg:
+            raise ValueError("缺少 SAM3 节点，请确保 ComfyUI 已包含 SAM3_VideoTrack。")
+    n, h, w = arr_u8.shape[:3]
+    step = max(1, int(sample_step))
+    indices = list(range(0, n, step))
+    if indices and indices[-1] != n - 1 and n > 1 and step > 1:
+        indices.append(n - 1)
+    m_count = len(indices)
+
+    max_edge = 1024
+    scale = min(1.0, max_edge / max(h, w))
+    sw = max(32, round(w * scale))
+    sh = max(32, round(h * scale))
+    frames_small = np.empty((m_count, sh, sw, 3), dtype=np.float32)
+    for idx_i, fi in enumerate(indices):
+        fr = np.ascontiguousarray(arr_u8[fi])
+        if (sh, sw) != (h, w):
+            fr = cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA)
+        frames_small[idx_i] = fr.astype(np.float32) * (1.0 / 255.0)
+    frames_t = torch.from_numpy(frames_small)
+
+    sam3_model = None
+    sam3_clip = None
+    cond = None
+    fwd = None
+    bwd = None
+    try:
+        model_management.throw_exception_if_processing_interrupted()
+        segment._release_comfy_vram()
+        sam3_model, sam3_clip, _ = reg["CheckpointLoaderSimple"]().load_checkpoint(sam3_ckpt)
+        text_prompt = (prompt_text or "face").strip() or "face"
+        cond = reg["CLIPTextEncode"]().encode(sam3_clip, text_prompt)[0]
+        fwd = reg["SAM3_VideoTrack"].execute(
+            images=frames_t,
+            model=sam3_model,
+            conditioning=cond,
+            detection_threshold=float(threshold),
+            max_objects=int(max_objects),
+            detect_interval=1,
+        ).args[0]
+        fwd_scores = [float(s) for s in (fwd.get("scores") or [])]
+        fwd_masks = _unpack_sam3_objects(fwd)
+
+        bwd_masks = None
+        bwd_scores = []
+        if bidirectional and m_count > 1:
+            model_management.throw_exception_if_processing_interrupted()
+            bwd = reg["SAM3_VideoTrack"].execute(
+                images=frames_t.flip(0),
+                model=sam3_model,
+                conditioning=cond,
+                detection_threshold=float(threshold),
+                max_objects=int(max_objects),
+                detect_interval=1,
+            ).args[0]
+            bwd_scores = [float(s) for s in (bwd.get("scores") or [])]
+            bwd_masks = _unpack_sam3_objects(bwd)[::-1].copy()
+    finally:
+        del fwd, bwd, cond, sam3_clip, sam3_model, frames_t, frames_small
+        segment._release_comfy_vram()
+
+    # Resize raw SAM3 masks (Hm, Wm) -> (sh, sw) bool for accurate matching & preview overlay.
+    def _resize_obj_masks(obj_arr):
+        n_obj = obj_arr.shape[1]
+        out = np.zeros((m_count, n_obj, sh, sw), dtype=bool)
+        for oi in range(n_obj):
+            for ti in range(m_count):
+                src = obj_arr[ti, oi]
+                if not np.any(src):
+                    continue
+                if src.shape == (sh, sw):
+                    out[ti, oi] = src
+                else:
+                    out[ti, oi] = cv2.resize(src.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+        return out
+
+    fwd_s = _resize_obj_masks(fwd_masks)
+    del fwd_masks
+    combined_objs = []  # list of (masks_bool[M,sh,sw], score)
+    used_bwd = set()
+
+    def _mask_stats(mb):
+        boxes = {}
+        for ti in range(m_count):
+            ys, xs = np.nonzero(mb[ti])
+            if xs.size == 0:
+                continue
+            x1, x2 = float(xs.min()), float(xs.max())
+            y1, y2 = float(ys.min()), float(ys.max())
+            boxes[ti] = np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0, max(1.0, x2 - x1), max(1.0, y2 - y1)], dtype=float)
+        return boxes
+
+    if bwd_masks is not None and bwd_masks.shape[1] > 0:
+        bwd_s = _resize_obj_masks(bwd_masks)
+        del bwd_masks
+        fwd_stats = [_mask_stats(fwd_s[:, i]) for i in range(fwd_s.shape[1])]
+        bwd_stats = [_mask_stats(bwd_s[:, j]) for j in range(bwd_s.shape[1])]
+        pairs = []
+        for fi in range(fwd_s.shape[1]):
+            for bi in range(bwd_s.shape[1]):
+                inter = int(np.logical_and(fwd_s[:, fi], bwd_s[:, bi]).sum())
+                union = int(np.logical_or(fwd_s[:, fi], bwd_s[:, bi]).sum())
+                iou = (inter / union) if union > 0 else 0.0
+                common_t = set(fwd_stats[fi].keys()) & set(bwd_stats[bi].keys())
+                dist_ok = False
+                if common_t:
+                    dists = [math.hypot(fwd_stats[fi][t][0] - bwd_stats[bi][t][0], fwd_stats[fi][t][1] - bwd_stats[bi][t][1]) for t in common_t]
+                    refs = [max(fwd_stats[fi][t][2], fwd_stats[fi][t][3], bwd_stats[bi][t][2], bwd_stats[bi][t][3]) for t in common_t]
+                    dist_ok = float(np.median(dists)) < 0.65 * max(1.0, float(np.median(refs)))
+                if iou > 0.12 or dist_ok:
+                    pairs.append((iou, fi, bi))
+        pairs.sort(key=lambda x: x[0], reverse=True)
+        used_fwd = set()
+        for _iou, fi, bi in pairs:
+            if fi in used_fwd or bi in used_bwd:
+                continue
+            used_fwd.add(fi)
+            used_bwd.add(bi)
+            merged = np.logical_or(fwd_s[:, fi], bwd_s[:, bi])
+            sc_f = fwd_scores[fi] if fi < len(fwd_scores) else 0.9
+            sc_b = bwd_scores[bi] if bi < len(bwd_scores) else 0.9
+            combined_objs.append((merged, max(sc_f, sc_b)))
+        for fi in range(fwd_s.shape[1]):
+            if fi not in used_fwd:
+                combined_objs.append((fwd_s[:, fi], fwd_scores[fi] if fi < len(fwd_scores) else 0.8))
+        for bi in range(bwd_s.shape[1]):
+            if bi not in used_bwd:
+                combined_objs.append((bwd_s[:, bi], bwd_scores[bi] if bi < len(bwd_scores) else 0.8))
+        del bwd_s
+    else:
+        for fi in range(fwd_s.shape[1]):
+            combined_objs.append((fwd_s[:, fi], fwd_scores[fi] if fi < len(fwd_scores) else 0.85))
+    del fwd_s
+
+    min_hits = 1 if m_count <= 1 else max(2, int(m_count * 0.10))
+    cleanup_node = reg.get("MVEx_MaskCleanup")
+    sx, sy = w / sw, h / sh
+
+    surviving = []
+    for mb, sc in combined_objs:
+        hits_raw = int(np.any(mb, axis=(1, 2)).sum())
+        if hits_raw < min_hits:
+            continue
+        if cleanup_node is not None and m_count >= 2:
+            # Adaptive mask cleanup scaled to small tracking resolution
+            shorts = []
+            for ti in range(m_count):
+                ys, xs = np.nonzero(mb[ti])
+                if xs.size:
+                    shorts.append(min(float(xs.max() - xs.min() + 1), float(ys.max() - ys.min() + 1)))
+            med_s = float(np.median(shorts)) if shorts else 0.0
+            try:
+                m_t = torch.from_numpy(mb.astype(np.float32))
+                if med_s < 60.0:
+                    method = {"method": "components", "min_pixels": 16, "min_frames": min(2, m_count)}
+                    edge_grow = 3
+                else:
+                    method = {"method": "shrink_grow", "shrink": min(8, max(2, int(med_s * 0.08))), "min_frames": min(2, m_count)}
+                    edge_grow = 4
+                cleaned = cleanup_node.execute(masks=m_t, threshold=0.5, method=method, edge_grow=edge_grow).args[0]
+                cleaned_b = cleaned.detach().cpu().numpy() > 0.5
+                if np.any(cleaned_b):
+                    mb = cleaned_b
+            except Exception as exc:
+                LOG.info("[Tela Director] MVEx_MaskCleanup 跳过：%s", exc)
+
+        raw_boxes = {}
+        for ti, fi in enumerate(indices):
+            ys, xs = np.nonzero(mb[ti])
+            if xs.size == 0:
+                continue
+            x1, x2 = float(xs.min()) * sx, float(xs.max() + 1) * sx
+            y1, y2 = float(ys.min()) * sy, float(ys.max() + 1) * sy
+            raw_boxes[fi] = np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0, max(1.0, x2 - x1), max(1.0, y2 - y1)], dtype=float)
+        if len(raw_boxes) < min_hits:
+            continue
+        surviving.append((mb, raw_boxes, sc))
+
+    surviving.sort(key=lambda item: float(np.median([b[0] for b in item[1].values()])))
+    fmap = {fi: ti for ti, fi in enumerate(indices)}
+    result = []
+    for idx, (mb, boxes_map, sc) in enumerate(surviving, 1):
+        all_boxes = np.stack(list(boxes_map.values()), axis=0)
+        med = np.median(all_boxes, axis=0)
+        cx, cy, bw, bh = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
+        pos_label = "左侧" if cx < w * 0.38 else ("右侧" if cx > w * 0.62 else "中间")
+        sorted_frames = sorted(boxes_map.keys())
+        best_frame = max(sorted_frames, key=lambda f: float(np.dot(boxes_map[f][2:], [0.5, 0.5])))
+        color = TRACK_COLORS[(idx - 1) % len(TRACK_COLORS)]
+        entry = dict(
+            id=idx,
+            cx=cx,
+            cy=cy,
+            bw=round(bw),
+            bh=round(bh),
+            avg_conf=round(float(sc), 3),
+            hits=len(boxes_map),
+            total_frames=n,
+            coverage=round(len(boxes_map) / max(m_count, 1), 3),
+            first_frame=sorted_frames[0],
+            last_frame=sorted_frames[-1],
+            best_frame=best_frame,
+            pos_label=pos_label,
+            color="#%02x%02x%02x" % color,
+            rgb_color=color,
+            raw_boxes=boxes_map,
+            sam_masks=mb,
+            sam_frame_map=fmap,
+        )
+        if step == 1:
+            entry["path"] = [boxes_map.get(fi) for fi in range(n)]
+        result.append(entry)
+    return result
+
+
+def _build_sam3_mask_and_weights(track, h, w, grow_px=6):
+    """Build full-res soft pixel mask tensor [N, H, W] and temporal fade weights from SAM3 bool masks."""
+    mb = track["sam_masks"]
+    n = mb.shape[0]
+    mask = torch.zeros((n, h, w), dtype=torch.float32)
+    valid = [False] * n
+    k = max(3, int(grow_px) * 2 + 1)
+    if k % 2 == 0:
+        k += 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)) if grow_px > 0 else None
+    for i in range(n):
+        src = mb[i]
+        if not np.any(src):
+            continue
+        m_u8 = src.astype(np.uint8) * 255
+        if m_u8.shape != (h, w):
+            m_u8 = cv2.resize(m_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+        if kernel is not None:
+            m_u8 = cv2.dilate(m_u8, kernel, iterations=1)
+        m_u8 = cv2.GaussianBlur(m_u8, (k, k), 0)
+        mask[i] = torch.from_numpy(m_u8.astype(np.float32) * (1.0 / 255.0))
+        valid[i] = True
+    weights = [float(ok) for ok in valid]
+    for i, ok in enumerate(valid):
+        if not ok:
+            for j in range(max(0, i - 2), min(n, i + 3)):
+                weights[j] = min(weights[j], abs(i - j) / 3.0)
+    return mask, tuple(weights)
+
+
+def _mvex_plan_and_crop(working_u8, mask_f32, path, requested_mp=1.25):
+    """Plan smooth zoomed crop boxes via MaskVidExperiments and extract compact uint8/float32 crop batches."""
+    reg = nodes.NODE_CLASS_MAPPINGS
+    if "MVEx_SubjectCrop" not in reg:
+        raise ValueError("未安装 MaskVidExperiments 节点包，无法使用动态跟焦裁切。")
+    mvex_mod = sys.modules[reg["MVEx_SubjectCrop"].__module__]
+    n, work_h, work_w = working_u8.shape[:3]
+
+    # Plan on a <=960px copy for speed and low RAM at 2x HD.
+    plan_scale = min(1.0, 960.0 / max(work_h, work_w))
+    pw = max(32, int(round(work_w * plan_scale)))
+    ph = max(32, int(round(work_h * plan_scale)))
+    binary_small = np.zeros((n, ph, pw), dtype=bool)
+    for i in range(n):
+        m = mask_f32[i].numpy()
+        if plan_scale < 1.0:
+            m = cv2.resize(m, (pw, ph), interpolation=cv2.INTER_AREA)
+        binary_small[i] = m > 0.10
+    if not binary_small.any():
+        raise ValueError("遮罩为空，无法规划动态跟焦裁切。")
+
+    p = mvex_mod._cell_params({
+        "mode": "zoomed",
+        "crop_scale": 1.8,
+        "padding": "firm",
+        "prefer": "stillness",
+        "pad_surplus_tol": 16,
+        "zoom_step": 1.0,
+        "aspect_ratio": 0.0,
+    })
+    boxes_small, info = mvex_mod.planner.plan(binary_small, "zoomed", p, divisible_by=16)
+
+    sx, sy = work_w / pw, work_h / ph
+    boxes = []
+    for b in boxes_small:
+        x1 = max(0, int(round(b["x"] * sx)))
+        y1 = max(0, int(round(b["y"] * sy)))
+        x2 = min(work_w, int(round((b["x"] + b["width"]) * sx)))
+        y2 = min(work_h, int(round((b["y"] + b["height"]) * sy)))
+        bw = max(16, x2 - x1)
+        bh = max(16, y2 - y1)
+        if x1 + bw > work_w:
+            x1 = max(0, work_w - bw)
+        if y1 + bh > work_h:
+            y1 = max(0, work_h - bh)
+        boxes.append({"x": x1, "y": y1, "width": bw, "height": bh})
+
+    max_bw = max(b["width"] for b in boxes)
+    max_bh = max(b["height"] for b in boxes)
+    min_bw = min(b["width"] for b in boxes)
+    min_bh = min(b["height"] for b in boxes)
+    max_box_mp = (max_bw * max_bh) / 1_000_000.0
+
+    valid_boxes = [b for b in path if b is not None]
+    med_short = float(np.median([min(b[2], b[3]) for b in valid_boxes])) if valid_boxes else float(min(max_bw, max_bh) * 0.5)
+    if med_short < 48.0:
+        eff_mp = min(0.55, max(0.30, max_box_mp * 4.4))
+    elif med_short < 75.0:
+        eff_mp = min(0.85, max(0.45, max_box_mp * 6.25))
+    else:
+        eff_mp = min(float(requested_mp), max(0.65, max_box_mp * 4.0))
+    eff_mp = max(0.25, min(float(requested_mp), eff_mp))
+
+    aspect = float(info.get("aspect") or (max_bw / max(1.0, max_bh)))
+    target_px = eff_mp * 1_000_000.0
+    th_raw = math.sqrt(target_px / max(aspect, 0.1))
+    tw_raw = th_raw * aspect
+    crop_h = max(256, int(round(th_raw / 32.0)) * 32)
+    crop_w = max(256, int(round(tw_raw / 32.0)) * 32)
+    # Never shrink below max planned box unless capped by requested_mp.
+    if crop_w < max_bw and (max_bw * max_bh) / 1_000_000.0 <= float(requested_mp):
+        crop_w = max(256, math.ceil(max_bw / 32.0) * 32)
+    if crop_h < max_bh and (max_bw * max_bh) / 1_000_000.0 <= float(requested_mp):
+        crop_h = max(256, math.ceil(max_bh / 32.0) * 32)
+    # Keep total area <= requested_mp * 1.1
+    while crop_w * crop_h > max(0.30, float(requested_mp)) * 1_150_000.0 and min(crop_w, crop_h) > 256:
+        if crop_w >= crop_h:
+            crop_w -= 32
+        else:
+            crop_h -= 32
+
+    cropped_u8 = np.empty((n, crop_h, crop_w, 3), dtype=np.uint8)
+    cropped_mask = torch.empty((n, crop_h, crop_w), dtype=torch.float32)
+    for i, b in enumerate(boxes):
+        x, y, bw, bh = b["x"], b["y"], b["width"], b["height"]
+        sub = working_u8[i, y:y + bh, x:x + bw]
+        interp = cv2.INTER_CUBIC if (crop_w * crop_h >= bw * bh) else cv2.INTER_AREA
+        if (bh, bw) != (crop_h, crop_w):
+            cropped_u8[i] = cv2.resize(sub, (crop_w, crop_h), interpolation=interp)
+        else:
+            cropped_u8[i] = sub
+        m_sub = mask_f32[i, y:y + bh, x:x + bw].numpy()
+        if (bh, bw) != (crop_h, crop_w):
+            m_sub = cv2.resize(m_sub, (crop_w, crop_h), interpolation=cv2.INTER_LINEAR)
+        cropped_mask[i] = torch.from_numpy(np.clip(m_sub, 0.0, 1.0).astype(np.float32))
+
+    eff_actual_mp = (crop_w * crop_h) / 1_000_000.0
+    LOG.info(
+        "[Tela Director] MVEx 动态跟焦裁切: med_face=%.1fpx boxes=%dx%d..%dx%d -> render=%dx%d (%.2fMP)",
+        med_short, min_bw, min_bh, max_bw, max_bh, crop_w, crop_h, eff_actual_mp,
+    )
+    return cropped_u8, cropped_mask, boxes, round(eff_actual_mp, 2)
+
+
+def _mvex_uncrop_inplace(working_u8, repaired_crop_f32, cropped_mask_f32, boxes, weights, feather=16):
+    """RAM-safe frame-by-frame in-place blend matching MVEx_SubjectUncrop edge feathering."""
+    n, img_h, img_w = working_u8.shape[:3]
+    for i in range(n):
+        wt = float(weights[i]) if i < len(weights) else 1.0
+        if wt <= 0.0:
+            continue
+        b = boxes[i]
+        x, y, bw, bh = int(b["x"]), int(b["y"]), int(b["width"]), int(b["height"])
+        x = max(0, min(img_w - 1, x))
+        y = max(0, min(img_h - 1, y))
+        bw = max(1, min(img_w - x, bw))
+        bh = max(1, min(img_h - y, bh))
+
+        crop_f = repaired_crop_f32[i].clamp(0.0, 1.0).numpy()
+        if crop_f.shape[:2] != (bh, bw):
+            interp = cv2.INTER_AREA if (bw * bh < crop_f.shape[0] * crop_f.shape[1]) else cv2.INTER_CUBIC
+            crop_f = cv2.resize(crop_f, (bw, bh), interpolation=interp)
+
+        alpha = np.ones((bh, bw), dtype=np.float32)
+        fx, fy = min(int(feather), bw // 2), min(int(feather), bh // 2)
+        if fy > 0:
+            ramp = np.linspace(0.0, 1.0, fy + 2, dtype=np.float32)[1:-1]
+            if y > 0:
+                alpha[:fy, :] *= ramp[:, None]
+            if y + bh < img_h:
+                alpha[bh - fy:, :] *= ramp[::-1][:, None]
+        if fx > 0:
+            ramp = np.linspace(0.0, 1.0, fx + 2, dtype=np.float32)[1:-1]
+            if x > 0:
+                alpha[:, :fx] *= ramp[None, :]
+            if x + bw < img_w:
+                alpha[:, bw - fx:] *= ramp[::-1][None, :]
+
+        if cropped_mask_f32 is not None:
+            m = cropped_mask_f32[i].numpy()
+            if m.shape != (bh, bw):
+                m = cv2.resize(m, (bw, bh), interpolation=cv2.INTER_LINEAR)
+            ksize = max(5, min(21, min(bw, bh) // 10))
+            if ksize % 2 == 0:
+                ksize += 1
+            m_soft = cv2.GaussianBlur(np.clip(m, 0.0, 1.0).astype(np.float32), (ksize, ksize), 0)
+            alpha *= m_soft
+
+        alpha = (alpha * wt)[..., None]
+        orig_f = working_u8[i, y:y + bh, x:x + bw].astype(np.float32) * (1.0 / 255.0)
+        blended = orig_f * (1.0 - alpha) + crop_f * alpha
+        working_u8[i, y:y + bh, x:x + bw] = np.rint(np.clip(blended, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _run_vosr2_refine(crop_f32, model_name, seed, report, shot, chunk_size=8):
+    """Run VOSR2 1x refinement in small GPU chunks with wavelet color match and full VRAM release."""
+    reg = nodes.NODE_CLASS_MAPPINGS
+    if "VOSR2ModelLoader" not in reg or "VOSR2Upscale" not in reg:
+        raise ValueError("未安装 ComfyUI-VOSR2 节点包，无法执行 VOSR2 肤质精修。")
+    n = crop_f32.shape[0]
+    out = torch.empty_like(crop_f32)
+    vosr_bundle = None
+    try:
+        segment._release_comfy_vram()
+        report(f"VOSR2 肤质精修 ({model_name})", shot)
+        vosr_bundle = reg["VOSR2ModelLoader"].execute(model=model_name, dtype="default").args[0]
+        for start in range(0, n, chunk_size):
+            model_management.throw_exception_if_processing_interrupted()
+            end = min(n, start + chunk_size)
+            chunk_in = crop_f32[start:end].clamp(0.0, 1.0)
+            chunk_out = reg["VOSR2Upscale"].execute(
+                model=vosr_bundle,
+                image=chunk_in,
+                upscale=1,
+                seed=int(seed) + start,
+                color_alignment="wavelet",
+                tile_size=512,
+                tile_overlap=32,
+                vae_tile_size=1024,
+                vae_tile_overlap=32,
+            ).args[0].detach().cpu().clamp(0.0, 1.0)
+            out[start:end] = chunk_out
+    finally:
+        del vosr_bundle
+        segment._release_comfy_vram()
+    return out
 
 
 def _build_track_mask_and_weights(path, h, w, margin=0.10):
@@ -762,12 +1279,26 @@ def preview(data):
     denoise = float(data.get("denoise", 0.30))
     if not (0.05 <= denoise <= 0.85):
         raise ValueError("修脸重绘强度须在 0.05 到 0.85 之间。")
+    tracker = (data.get("tracker") or "yolo").strip().lower()
+    if tracker not in ("yolo", "sam3"):
+        raise ValueError("tracker 仅支持 yolo 或 sam3。")
+    sam3_list = sam3_models()
+    vosr2_list = vosr2_models()
     detector_model = data.get("detector_model", "")
-    models = yolo_bbox_models()
-    if not models:
-        raise ValueError("未找到人脸检测模型，请将 face_yolov8n.pt 或 face_yolov8m.pt 放入 ComfyUI/models/ultralytics/bbox/。")
-    if not detector_model:
-        detector_model = next((m for m in models if "yolov8m" in m.lower()), models[0])
+    sam3_model = (data.get("sam3_model") or "").strip()
+    sam3_prompt = (data.get("sam3_prompt") or "face").strip() or "face"
+    sam3_bidirectional = bool(data.get("sam3_bidirectional", True))
+    if tracker == "yolo":
+        models = yolo_bbox_models()
+        if not models:
+            raise ValueError("未找到人脸检测模型，请将 face_yolov8n.pt 或 face_yolov8m.pt 放入 ComfyUI/models/ultralytics/bbox/。")
+        if not detector_model:
+            detector_model = next((m for m in models if "yolov8m" in m.lower()), models[0])
+    else:
+        if not sam3_list:
+            raise ValueError("未找到 SAM3 模型，请确认 checkpoints/ 下存在 sam3*.safetensors 且 ComfyUI 包含 SAM3 节点。")
+        if not sam3_model or sam3_model not in sam3_list:
+            sam3_model = sam3_list[0]
     portrait = (data.get("portrait") or "").strip()
     if portrait:
         input_path(Path(folder_paths.get_input_directory()), portrait)
@@ -813,8 +1344,18 @@ def preview(data):
             scale_display = 2
 
     sample_step = max(1, n // 24)
-    detector = load_detector(detector_model)
-    tracks = track_faces(arr, detector, confidence=DEFAULT_CONF, min_face=DEFAULT_MIN_FACE, sample_step=sample_step)
+    if tracker == "sam3":
+        tracks = _track_faces_sam3(
+            arr,
+            sam3_model,
+            prompt_text=sam3_prompt,
+            bidirectional=sam3_bidirectional,
+            sample_step=sample_step,
+        )
+    else:
+        detector = load_detector(detector_model)
+        tracks = track_faces(arr, detector, confidence=DEFAULT_CONF, min_face=DEFAULT_MIN_FACE, sample_step=sample_step)
+        del detector
     preview_url, preview_frame = render_preview_data_url(arr, tracks)
     faces_summary = [
         dict(
@@ -844,6 +1385,13 @@ def preview(data):
         target_size=f"{w * 2}×{h * 2}" if resolution == "2x" else f"{w}×{h}",
         denoise=denoise,
         portrait=portrait,
+        tracker=tracker,
+        sam3_model=sam3_model,
+        sam3_prompt=sam3_prompt,
+        sam3_bidirectional=sam3_bidirectional,
+        sam3_models=sam3_list,
+        vosr2_models=vosr2_list,
+        has_mvex=has_mvex(),
         detector_model=detector_model,
         restore_models=facerestore_models(),
         facefix_megapixels=float(data.get("facefix_megapixels", 1.25)),
@@ -919,11 +1467,39 @@ def run_facefix(data, report):
     resolution = data.get("resolution", "1x")
     if resolution not in ("1x", "2x"):
         raise ValueError("resolution 仅支持 1x 或 2x。")
+    tracker = (data.get("tracker") or "yolo").strip().lower()
+    if tracker not in ("yolo", "sam3"):
+        raise ValueError("tracker 仅支持 yolo 或 sam3。")
+    sam3_list = sam3_models()
+    sam3_model = (data.get("sam3_model") or "").strip()
+    sam3_prompt = (data.get("sam3_prompt") or "face").strip() or "face"
+    sam3_bidirectional = bool(data.get("sam3_bidirectional", True))
+    default_crop = "mvex_zoomed" if has_mvex() else "tela_static"
+    crop_mode = (data.get("crop_mode") or default_crop).strip().lower()
+    if crop_mode not in ("mvex_zoomed", "tela_static"):
+        raise ValueError("crop_mode 仅支持 mvex_zoomed 或 tela_static。")
+    if crop_mode == "mvex_zoomed" and not has_mvex():
+        crop_mode = "tela_static"
+    vosr2_list = vosr2_models()
+    vosr2_refine = bool(data.get("vosr2_refine", False)) and engine == "h3"
+    vosr2_model = (data.get("vosr2_model") or "").strip()
+    if vosr2_refine:
+        if not vosr2_list:
+            raise ValueError("未找到 VOSR2 模型，请确认 models/vosr2/ 下存在可用权重且已安装 comfyui-vosr2。")
+        if not vosr2_model or vosr2_model not in vosr2_list:
+            vosr2_model = vosr2_list[0]
+
     targets = _normalize_targets(data, engine=engine)
     models = yolo_bbox_models()
-    if not models:
-        raise ValueError("未找到人脸检测模型，请将 face_yolov8n.pt 或 face_yolov8m.pt 放入 ComfyUI/models/ultralytics/bbox/。")
-    detector_model = data.get("detector_model", "") or next((m for m in models if "yolov8m" in m.lower()), models[0])
+    detector_model = data.get("detector_model", "") or (next((m for m in models if "yolov8m" in m.lower()), models[0]) if models else "")
+    if tracker == "yolo":
+        if not models:
+            raise ValueError("未找到人脸检测模型，请将 face_yolov8n.pt 或 face_yolov8m.pt 放入 ComfyUI/models/ultralytics/bbox/。")
+    else:
+        if not sam3_list:
+            raise ValueError("未找到 SAM3 模型，请确认 checkpoints/ 下存在 sam3*.safetensors 且 ComfyUI 包含 SAM3 节点。")
+        if not sam3_model or sam3_model not in sam3_list:
+            sam3_model = sam3_list[0]
     facefix_mp = float(data.get("facefix_megapixels", 1.25))
 
     restore_model_name = ""
@@ -1005,21 +1581,32 @@ def run_facefix(data, report):
         working_u8 = arr.copy()
         del arr
 
-    report("多人人脸检测跟踪", shot)
-    detector = load_detector(detector_model)
-    tracks = track_faces(
-        working_u8,
-        detector,
-        confidence=DEFAULT_CONF,
-        min_face=DEFAULT_MIN_FACE,
-        max_gap=MAX_TRACK_GAP,
-        interp_gap=MAX_INTERP_GAP,
-        smoothing=7 if engine == "restore" else 5,
-        sample_step=1,
-    )
+    if tracker == "sam3":
+        report(f"SAM3 {'双向' if sam3_bidirectional else '正向'}追踪抠脸", shot)
+        tracks = _track_faces_sam3(
+            working_u8,
+            sam3_model,
+            prompt_text=sam3_prompt,
+            bidirectional=sam3_bidirectional,
+            sample_step=1,
+        )
+        detector = load_detector(detector_model) if (engine == "h3" and detector_model and any(t["portrait"] for t in targets)) else None
+    else:
+        report("多人人脸检测跟踪", shot)
+        detector = load_detector(detector_model)
+        tracks = track_faces(
+            working_u8,
+            detector,
+            confidence=DEFAULT_CONF,
+            min_face=DEFAULT_MIN_FACE,
+            max_gap=MAX_TRACK_GAP,
+            interp_gap=MAX_INTERP_GAP,
+            smoothing=7 if engine == "restore" else 5,
+            sample_step=1,
+        )
     tracks_by_id = {t["id"]: t for t in tracks}
 
-    # Preload & auto-crop portrait references using the same CPU YOLO detector before freeing it.
+    # Preload & auto-crop portrait references using the CPU YOLO detector before freeing it.
     portrait_imgs = {}
     if engine == "h3":
         for t in targets:
@@ -1060,26 +1647,56 @@ def run_facefix(data, report):
                 face_id = t["face_id"]
                 t_denoise = t["denoise"]
                 t_portrait = t["portrait"]
-                track_path = tracks_by_id[face_id]["path"]
-                eff_mp = _adaptive_facefix_mp(track_path, work_w, work_h, requested_mp=facefix_mp)
-                applied_mps[str(face_id)] = eff_mp
-                report(f"局部修脸{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)}) · {eff_mp:.2f}MP", shot)
-                mask, weights = _build_track_mask_and_weights(track_path, work_h, work_w, margin=0.10)
-                _write_temp_ffv1_mkv(working_u8, tmp_mkv, work_w, work_h)
-                canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
-                canvas = reg["MieTelaH3Canvas"].execute(
-                    source=canvas_source,
-                    mask=mask,
-                    denoise=t_denoise,
-                    diff_diffusion="auto",
-                    facefix=True,
-                    invert=False,
-                    grow=grow_px,
-                    feather=feather_px,
-                    frame_policy="Pad Last Frame & Trim",
-                    facefix_megapixels=eff_mp,
-                ).args[0]
+                tr = tracks_by_id[face_id]
+                track_path = tr["path"]
 
+                if tracker == "sam3":
+                    mask, weights = _build_sam3_mask_and_weights(tr, work_h, work_w, grow_px=6 if is_2x else 4)
+                else:
+                    mask, weights = _build_track_mask_and_weights(track_path, work_h, work_w, margin=0.10)
+
+                if crop_mode == "mvex_zoomed":
+                    report(f"MVEx 动态跟焦裁切 #{face_id} ({idx}/{len(targets)})", shot)
+                    cropped_u8, cropped_mask, boxes, eff_mp = _mvex_plan_and_crop(
+                        working_u8, mask, track_path, requested_mp=facefix_mp,
+                    )
+                    applied_mps[str(face_id)] = eff_mp
+                    crop_h, crop_w = cropped_u8.shape[1:3]
+                    _write_temp_ffv1_mkv(cropped_u8, tmp_mkv, crop_w, crop_h)
+                    del cropped_u8
+                    canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
+                    canvas = reg["MieTelaH3Canvas"].execute(
+                        source=canvas_source,
+                        mask=cropped_mask,
+                        denoise=t_denoise,
+                        diff_diffusion="auto",
+                        facefix=False,
+                        invert=False,
+                        grow=grow_px,
+                        feather=feather_px,
+                        frame_policy="Pad Last Frame & Trim",
+                    ).args[0]
+                    expect_shape = (n, crop_h, crop_w, 3)
+                else:
+                    eff_mp = _adaptive_facefix_mp(track_path, work_w, work_h, requested_mp=facefix_mp)
+                    applied_mps[str(face_id)] = eff_mp
+                    _write_temp_ffv1_mkv(working_u8, tmp_mkv, work_w, work_h)
+                    canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
+                    canvas = reg["MieTelaH3Canvas"].execute(
+                        source=canvas_source,
+                        mask=mask,
+                        denoise=t_denoise,
+                        diff_diffusion="auto",
+                        facefix=True,
+                        invert=False,
+                        grow=grow_px,
+                        feather=feather_px,
+                        frame_policy="Pad Last Frame & Trim",
+                        facefix_megapixels=eff_mp,
+                    ).args[0]
+                    expect_shape = (n, work_h, work_w, 3)
+
+                report(f"局部修脸{' 2×' if is_2x else ''} #{face_id} ({idx}/{len(targets)}) · {eff_mp:.2f}MP", shot)
                 refs = {"canvas": canvas}
                 if t_portrait:
                     refs["reference_images"] = {"ref_image_0": portrait_imgs[t_portrait]}
@@ -1120,13 +1737,38 @@ def run_facefix(data, report):
                     raise RuntimeError(msg)
                 repaired = repaired.detach().cpu()
 
-                if tuple(repaired.shape) != (n, work_h, work_w, 3):
-                    raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {(n, work_h, work_w, 3)}")
+                if tuple(repaired.shape) != expect_shape:
+                    raise ValueError(f"修脸输出尺寸不匹配：{tuple(repaired.shape)} != {expect_shape}")
 
-                model_management.throw_exception_if_processing_interrupted()
-                report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
-                _blend_repaired_inplace(working_u8, repaired, weights)
-                del repaired, mask, canvas, canvas_source
+                del canvas, canvas_source
+                if low_vram:
+                    segment._release_comfy_vram()
+
+                if crop_mode == "mvex_zoomed":
+                    if vosr2_refine:
+                        repaired = _run_vosr2_refine(repaired, vosr2_model, seed + idx * 100, report, shot)
+                    model_management.throw_exception_if_processing_interrupted()
+                    report(f"动态跟焦贴回 #{face_id} ({idx}/{len(targets)})", shot)
+                    _mvex_uncrop_inplace(working_u8, repaired, cropped_mask, boxes, weights, feather=16)
+                    del cropped_mask
+                else:
+                    if vosr2_refine:
+                        # Run VOSR2 only on a tight face crop around the static Tela output to avoid full-frame OOM.
+                        repaired_u8 = np.rint(np.clip(repaired.numpy(), 0.0, 1.0) * 255.0).astype(np.uint8)
+                        if has_mvex():
+                            sub_u8, sub_mask, sub_boxes, _ = _mvex_plan_and_crop(repaired_u8, mask, track_path, requested_mp=0.50)
+                            sub_f32 = _run_vosr2_refine(
+                                torch.from_numpy(sub_u8.astype(np.float32) * (1.0 / 255.0)),
+                                vosr2_model, seed + idx * 100, report, shot,
+                            )
+                            _mvex_uncrop_inplace(repaired_u8, sub_f32, sub_mask, sub_boxes, weights, feather=16)
+                            del sub_u8, sub_mask, sub_f32
+                        repaired = torch.from_numpy(repaired_u8.astype(np.float32) * (1.0 / 255.0))
+                        del repaired_u8
+                    model_management.throw_exception_if_processing_interrupted()
+                    report(f"混合贴回 #{face_id} ({idx}/{len(targets)})", shot)
+                    _blend_repaired_inplace(working_u8, repaired, weights)
+                del repaired, mask
                 if low_vram:
                     segment._release_comfy_vram()
 
@@ -1143,13 +1785,20 @@ def run_facefix(data, report):
             shot=shot,
             version=version,
             engine=engine,
+            tracker=tracker,
+            sam3_model=sam3_model if tracker == "sam3" else None,
+            sam3_prompt=sam3_prompt if tracker == "sam3" else None,
+            sam3_bidirectional=sam3_bidirectional if tracker == "sam3" else None,
+            crop_mode=crop_mode if engine == "h3" else None,
+            vosr2_refine=vosr2_refine,
+            vosr2_model=vosr2_model if vosr2_refine else None,
             restore_model=restore_model_name or None,
             resolution="2x",
             width=work_w,
             height=work_h,
             frames=n,
             targets=targets,
-            detector_model=detector_model,
+            detector_model=detector_model if tracker == "yolo" else None,
             facefix_megapixels=facefix_mp,
             applied_megapixels=applied_mps or None,
             total_seconds=round(time.monotonic() - started, 3),
@@ -1172,13 +1821,20 @@ def run_facefix(data, report):
         media.export_mp4([stage], stage / "shot.mp4")
         ff_opts = dict(
             engine=engine,
+            tracker=tracker,
+            sam3_model=sam3_model if tracker == "sam3" else None,
+            sam3_prompt=sam3_prompt if tracker == "sam3" else None,
+            sam3_bidirectional=sam3_bidirectional if tracker == "sam3" else None,
+            crop_mode=crop_mode if engine == "h3" else None,
+            vosr2_refine=vosr2_refine,
+            vosr2_model=vosr2_model if vosr2_refine else None,
             restore_model=restore_model_name or None,
             targets=targets,
-            detector_model=detector_model,
+            detector_model=detector_model if tracker == "yolo" else None,
             facefix_megapixels=facefix_mp,
             applied_megapixels=applied_mps or None,
         )
-        key = json.dumps(["facefix-v3", shot, version, ff_opts], sort_keys=True)
+        key = json.dumps(["facefix-v4", shot, version, ff_opts], sort_keys=True)
         new_meta = dict(meta)
         new_meta.update(
             version=number,

@@ -1066,6 +1066,11 @@ export const deskTheme=`
 .desk .ff-ctrl-group[hidden]{display:none}
 .desk .ff-ctrl-group>small{color:var(--text-secondary);font-size:12px;white-space:nowrap}
 .desk .ff-ctrl-group select{width:auto;min-width:150px;padding:4px 8px;font-size:12.5px}
+.desk .ff-prompt-input{width:170px;min-width:120px;padding:4px 8px;font-size:12.5px;background:var(--bg-panel)}
+.desk .ff-toggle{display:inline-flex;align-items:center;gap:5px;margin:0;color:var(--text-secondary);font-size:12px;white-space:nowrap;cursor:pointer;flex:0 0 auto}
+.desk .ff-toggle input[type="checkbox"]{width:14px;height:14px}
+.desk .ff-redetect{padding:4px 10px;font-size:12px;background:var(--bg-elevated);border-color:var(--border-strong);white-space:nowrap}
+.desk .ff-redetect:hover{border-color:var(--accent);color:#e8fff9}
 .desk .ff-seg{
   display:inline-flex;
   padding:2px;
