@@ -223,6 +223,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         syncCtrlVisibility(null);
 
         let currentPlan=null;
+        let planSeq=0;
+        const savedByFace=new Map();
         function syncRestoreModels(list){
             syncSelect(rmSel,list);
         }
@@ -308,14 +310,14 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     :"请至少勾选 1 位人物";
             };
             for(const face of faces){
+                const prev=savedByFace.get(face.id);
                 const color=face.color||"#2ed573";
                 const card=element("div");card.className="ff-card";
                 card.style.setProperty("--face-color",color);
                 const topRow=element("div");topRow.className="ff-card-top";
                 const fHead=element("div");fHead.className="ff-card-head";
-                const check=element("input");check.type="checkbox";check.checked=true;
+                const check=element("input");check.type="checkbox";check.checked=prev?prev.checked:true;
                 const badge=element("strong",`#${face.id} ${face.pos_label}`);
-                badge.onclick=()=>{check.checked=!check.checked;updateBtn();};
                 const metaTxt=element("small",`${face.bw}×${face.bh}px · ${Math.round((face.avg_conf||0)*100)}%`);
                 fHead.append(check,badge,metaTxt);
                 const denSel=element("select");
@@ -327,7 +329,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     ]){
                         denSel.append(Object.assign(element("option",t),{value:v}));
                     }
-                    denSel.value="0.75";
+                    const savedVal=prev?.restoreStrength;
+                    denSel.value=(savedVal&&[...denSel.options].some(o=>o.value===savedVal))?savedVal:"0.75";
                 }else{
                     for(const [v,t] of [
                         ["0.3","0.30 · 轻修保原貌（1步）"],
@@ -337,11 +340,24 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     ]){
                         denSel.append(Object.assign(element("option",t),{value:v}));
                     }
+                    const savedVal=prev?.h3Denoise;
+                    if(savedVal&&[...denSel.options].some(o=>o.value===savedVal))denSel.value=savedVal;
                 }
                 topRow.append(fHead,denSel);
-                check.onchange=updateBtn;
 
-                const rowState={face_id:face.id,check,denSel,portrait:""};
+                const rowState={face_id:face.id,check,denSel,portrait:prev?.portrait||""};
+                const saveRow=()=>{
+                    const cur=savedByFace.get(face.id)||{};
+                    savedByFace.set(face.id,{
+                        checked:check.checked,
+                        portrait:rowState.portrait,
+                        h3Denoise:isRestore?(cur.h3Denoise||""):denSel.value,
+                        restoreStrength:isRestore?denSel.value:(cur.restoreStrength||""),
+                    });
+                };
+                badge.onclick=()=>{check.checked=!check.checked;saveRow();updateBtn();};
+                check.onchange=()=>{saveRow();updateBtn();};
+                denSel.onchange=()=>saveRow();
                 if(isRestore){
                     const note=element("small","极速复原使用通用人脸先验逐帧清晰化并自动匹配原脸光影，不读取人物参考图。");
                     note.className="ff-note";
@@ -375,7 +391,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         strip.hidden=!candidates.length;
                     }
 
-                    function setPortrait(p){
+                    function setPortrait(p,preserveDenoise=false){
                         rowState.portrait=p||"";
                         if(rowState.portrait&&!candidates.includes(rowState.portrait))candidates.push(rowState.portrait);
                         if(rowState.portrait){
@@ -386,13 +402,14 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                             const name=rowState.portrait.replaceAll("\\","/").split("/").pop();
                             fileText.textContent=name;fileText.title=rowState.portrait;
                             clearBtn.hidden=false;
-                            if(denSel.value==="0.3"||denSel.value==="0.4")denSel.value="0.5";
+                            if(!preserveDenoise&&(denSel.value==="0.3"||denSel.value==="0.4"))denSel.value="0.5";
                         }else{
                             thumbWrap.classList.remove("has-img");
                             thumbWrap.textContent="无图";
                             fileText.textContent="不带人物图（自然清晰化）";fileText.title="";
                             clearBtn.hidden=true;
                         }
+                        saveRow();
                         renderStrip();
                     }
 
@@ -412,7 +429,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         input.click();
                     };
                     clearBtn.onclick=()=>setPortrait("");
-                    setPortrait("");
+                    setPortrait(prev?.portrait||"",Boolean(prev?.h3Denoise)||!prev?.portrait);
                     card.append(topRow,selBar,strip);
                 }
                 rightCol.append(card);
@@ -458,6 +475,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
         }
 
         async function loadPlan(selectedModel){
+            const mySeq=++planSeq;
             foot.hidden=true;foot.replaceChildren();
             const isSam3=trackerValue==="sam3";
             content.replaceChildren(element("small",isSam3?`正在运行 SAM3 ${sam3BiCheck.checked?"双向":"正向"}追踪并生成像素遮罩预览…`:"正在检测镜头中的人物并生成编号预览图…"));
@@ -477,8 +495,10 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                         sam3_bidirectional:sam3BiCheck.checked,
                     }),
                 });
+                if(mySeq!==planSeq||!modal.open)return;
                 if(!planRes.ok)throw Error(await planRes.text());
                 const plan=await planRes.json();
+                if(mySeq!==planSeq||!modal.open)return;
                 if(!detSel.options.length&&plan.detector_model){
                     detSel.append(Object.assign(element("option",plan.detector_model),{value:plan.detector_model}));
                 }
@@ -486,6 +506,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                 currentPlan=plan;
                 renderPlan(plan);
             }catch(err){
+                if(mySeq!==planSeq||!modal.open)return;
                 content.replaceChildren(element("p","检测失败："+err.message));
             }
         }
