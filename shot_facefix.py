@@ -753,15 +753,15 @@ def _track_faces_sam3(arr_u8, sam3_ckpt, prompt_text="face", bidirectional=True,
 
 
 def _build_sam3_mask_and_weights(track, h, w, grow_px=6):
-    """Build full-res soft pixel mask tensor [N, H, W] and temporal fade weights from SAM3 bool masks."""
+    """Build full-res solid binary pixel mask [N, H, W] (1.0 inside face core) and temporal fade weights."""
     mb = track["sam_masks"]
     n = mb.shape[0]
     mask = torch.zeros((n, h, w), dtype=torch.float32)
     valid = [False] * n
-    k = max(3, int(grow_px) * 2 + 1)
-    if k % 2 == 0:
-        k += 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)) if grow_px > 0 else None
+    med_short = min(float(track.get("bw", 48)), float(track.get("bh", 48)))
+    rad = max(int(grow_px), min(24, int(round(med_short * 0.12)))) if grow_px > 0 else 0
+    k = rad * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)) if rad > 0 else None
     for i in range(n):
         src = mb[i]
         if not np.any(src):
@@ -769,10 +769,10 @@ def _build_sam3_mask_and_weights(track, h, w, grow_px=6):
         m_u8 = src.astype(np.uint8) * 255
         if m_u8.shape != (h, w):
             m_u8 = cv2.resize(m_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+        m_u8 = np.where(m_u8 >= 128, 255, 0).astype(np.uint8)
         if kernel is not None:
             m_u8 = cv2.dilate(m_u8, kernel, iterations=1)
-        m_u8 = cv2.GaussianBlur(m_u8, (k, k), 0)
-        mask[i] = torch.from_numpy(m_u8.astype(np.float32) * (1.0 / 255.0))
+        mask[i] = torch.from_numpy((m_u8 > 0).astype(np.float32))
         valid[i] = True
     weights = [float(ok) for ok in valid]
     for i, ok in enumerate(valid):
@@ -805,7 +805,7 @@ def _mvex_plan_and_crop(working_u8, mask_f32, path, requested_mp=1.25):
 
     p = mvex_mod._cell_params({
         "mode": "zoomed",
-        "crop_scale": 1.8,
+        "crop_scale": 1.5,
         "padding": "firm",
         "prefer": "stillness",
         "pad_surplus_tol": 16,
@@ -838,11 +838,11 @@ def _mvex_plan_and_crop(working_u8, mask_f32, path, requested_mp=1.25):
     valid_boxes = [b for b in path if b is not None]
     med_short = float(np.median([min(b[2], b[3]) for b in valid_boxes])) if valid_boxes else float(min(max_bw, max_bh) * 0.5)
     if med_short < 48.0:
-        eff_mp = min(0.55, max(0.30, max_box_mp * 4.4))
+        eff_mp = min(0.65, max(0.45, max_box_mp * 5.5))
     elif med_short < 75.0:
-        eff_mp = min(0.85, max(0.45, max_box_mp * 6.25))
+        eff_mp = min(0.95, max(0.55, max_box_mp * 6.5))
     else:
-        eff_mp = min(float(requested_mp), max(0.65, max_box_mp * 4.0))
+        eff_mp = min(float(requested_mp), max(0.75, max_box_mp * 4.0))
     eff_mp = max(0.25, min(float(requested_mp), eff_mp))
 
     aspect = float(info.get("aspect") or (max_bw / max(1.0, max_bh)))
@@ -906,7 +906,7 @@ def _mvex_uncrop_inplace(working_u8, repaired_crop_f32, cropped_mask_f32, boxes,
             crop_f = cv2.resize(crop_f, (bw, bh), interpolation=interp)
 
         alpha = np.ones((bh, bw), dtype=np.float32)
-        fx, fy = min(int(feather), bw // 2), min(int(feather), bh // 2)
+        fx, fy = min(int(feather), bw // 6), min(int(feather), bh // 6)
         if fy > 0:
             ramp = np.linspace(0.0, 1.0, fy + 2, dtype=np.float32)[1:-1]
             if y > 0:
@@ -924,11 +924,18 @@ def _mvex_uncrop_inplace(working_u8, repaired_crop_f32, cropped_mask_f32, boxes,
             m = cropped_mask_f32[i].numpy()
             if m.shape != (bh, bw):
                 m = cv2.resize(m, (bw, bh), interpolation=cv2.INTER_LINEAR)
-            ksize = max(5, min(21, min(bw, bh) // 10))
-            if ksize % 2 == 0:
-                ksize += 1
-            m_soft = cv2.GaussianBlur(np.clip(m, 0.0, 1.0).astype(np.float32), (ksize, ksize), 0)
-            alpha *= m_soft
+            m_core = (m > 0.5).astype(np.uint8)
+            if np.any(m_core):
+                pad = max(6, min(20, int(round(min(bw, bh) * 0.12))))
+                k = pad * 2 + 1
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+                m_dil = cv2.dilate(m_core, kernel, iterations=1)
+                m_blur = cv2.GaussianBlur(m_dil.astype(np.float32), (k, k), 0)
+                m_blend = np.maximum(m_core.astype(np.float32), m_blur)
+                alpha *= m_blend
+                alpha = np.where(m_core > 0, np.maximum(alpha, 1.0), alpha)
+            else:
+                alpha.fill(0.0)
 
         alpha = (alpha * wt)[..., None]
         orig_f = working_u8[i, y:y + bh, x:x + bw].astype(np.float32) * (1.0 / 255.0)
@@ -1662,6 +1669,9 @@ def run_facefix(data, report):
                     )
                     applied_mps[str(face_id)] = eff_mp
                     crop_h, crop_w = cropped_u8.shape[1:3]
+                    crop_min = min(crop_w, crop_h)
+                    crop_grow = max(6, min(20, int(round(crop_min * 0.018))))
+                    crop_feather = max(12, min(32, int(round(crop_min * 0.032))))
                     _write_temp_ffv1_mkv(cropped_u8, tmp_mkv, crop_w, crop_h)
                     del cropped_u8
                     canvas_source = InputImpl.VideoFromFile(str(tmp_mkv))
@@ -1672,8 +1682,8 @@ def run_facefix(data, report):
                         diff_diffusion="auto",
                         facefix=False,
                         invert=False,
-                        grow=grow_px,
-                        feather=feather_px,
+                        grow=crop_grow,
+                        feather=crop_feather,
                         frame_policy="Pad Last Frame & Trim",
                     ).args[0]
                     expect_shape = (n, crop_h, crop_w, 3)

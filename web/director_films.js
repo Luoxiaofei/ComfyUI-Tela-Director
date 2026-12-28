@@ -283,8 +283,8 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     :"提示：检测到远景小脸（< 42px），在原尺寸贴回会被像素上限锁死。建议切换为「2× 高清」。","warn");
             }else if(resValue==="2x"&&!isRestore&&minDim<55){
                 addBanner(restoreModels.length
-                    ?"提示：2× 下人脸仍偏小（< 55px）。H3 已自动启用自适应像素上限防花脸，建议强度选 0.30~0.40；也可切到「极速复原」模式对比效果。"
-                    :"提示：2× 下人脸仍偏小（< 55px）。H3 已自动启用自适应像素上限防花脸，建议强度选 0.30~0.40 轻修。","info");
+                    ?"提示：2× 下人脸偏小（< 55px）。已自动启用 MVEx 动态跟焦与自适应像素保护，带人物参考图建议用 0.50（2步）或极糊远景用 0.65（3步）；也可切到「极速复原」秒级对比。"
+                    :"提示：2× 下人脸偏小（< 55px）。已自动启用 MVEx 动态跟焦与自适应像素保护，带人物参考图建议用 0.50（2步）或极糊远景用 0.65（3步）。","info");
             }
             if(resValue==="2x"&&!plan.hd_exists){
                 addBanner("提示：该版本尚无 2× 高清版，提交后将自动先执行 RelayVSR 2× 放大（并独立保留干净底片 shot_2x_base.mp4），再在高清画面上逐人修脸。","info");
@@ -330,10 +330,10 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                     denSel.value="0.75";
                 }else{
                     for(const [v,t] of [
-                        ["0.3","0.30 · 微修保表情（1步）"],
-                        ["0.4","0.40 · 中等修脸"],
-                        ["0.5","0.50 · 人物图矫正五官（2步）"],
-                        ["0.65","0.65 · 强重绘（3步）"],
+                        ["0.3","0.30 · 轻修保原貌（1步）"],
+                        ["0.4","0.40 · 温和微修（1步加强）"],
+                        ["0.5","0.50 · 推荐 · 人物图矫正五官（2步）"],
+                        ["0.65","0.65 · 远景/糊脸强修（3步）"],
                     ]){
                         denSel.append(Object.assign(element("option",t),{value:v}));
                     }
@@ -386,7 +386,7 @@ export async function openFilms(host,project,current,exportShot,facefixShot){
                             const name=rowState.portrait.replaceAll("\\","/").split("/").pop();
                             fileText.textContent=name;fileText.title=rowState.portrait;
                             clearBtn.hidden=false;
-                            if(denSel.value==="0.3")denSel.value="0.5";
+                            if(denSel.value==="0.3"||denSel.value==="0.4")denSel.value="0.5";
                         }else{
                             thumbWrap.classList.remove("has-img");
                             thumbWrap.textContent="无图";
